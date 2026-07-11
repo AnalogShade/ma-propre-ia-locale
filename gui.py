@@ -2819,11 +2819,13 @@ Note : Shift + Entrée pour un saut de ligne."""
         
         def on_stt_change():
             selected = stt_var.get()
-            if selected == "small":
-                if self.stt_manager and not self.stt_manager.is_model_installed("small"):
+            if selected in ["small", "medium", "large-v3"]:
+                if self.stt_manager and not self.stt_manager.is_model_installed(selected):
+                    sizes = {"small": "~460 Mo", "medium": "~1.5 Go", "large-v3": "~3 Go"}
+                    size_str = sizes.get(selected, "inconnue")
                     ans = messagebox.askyesno(
                         "Téléchargement requis",
-                        "Le modèle amélioré 'small' (~460 Mo) n'est pas installé localement.\n"
+                        f"Le modèle '{selected}' ({size_str}) n'est pas installé localement.\n"
                         "Voulez-vous le télécharger et l'installer automatiquement ?\n"
                         "Cela peut prendre plusieurs minutes selon votre connexion Internet.",
                         parent=dialog
@@ -2858,7 +2860,7 @@ Note : Shift + Entrée pour un saut de ligne."""
                         def complete():
                             dialog.after(0, lambda: [
                                 progress_win.destroy(),
-                                messagebox.showinfo("Succès", "Modèle de dictée 'small' installé avec succès !", parent=dialog)
+                                messagebox.showinfo("Succès", f"Modèle de dictée '{selected}' installé avec succès !", parent=dialog)
                             ])
                             
                         def error(err):
@@ -2868,7 +2870,7 @@ Note : Shift + Entrée pour un saut de ligne."""
                                 stt_var.set("tiny")  # Revenir à tiny
                             ])
                             
-                        self.stt_manager.download_model("small", on_complete=complete, on_error=error)
+                        self.stt_manager.download_model(selected, on_complete=complete, on_error=error)
                     else:
                         stt_var.set("tiny")
         
@@ -2898,7 +2900,35 @@ Note : Shift + Entrée pour un saut de ligne."""
             activebackground="#1e1e1e",
             activeforeground="white"
         )
-        r_small.pack(anchor="w", padx=20, pady=(2, 15))
+        r_small.pack(anchor="w", padx=20, pady=(2, 2))
+        
+        r_medium = tk.Radiobutton(
+            dialog,
+            text="Très précis (medium - ~1.5 Go, excellent pour le français/Québec)",
+            variable=stt_var,
+            value="medium",
+            command=on_stt_change,
+            bg="#1e1e1e",
+            fg="#e0e0e0",
+            selectcolor="#333333",
+            activebackground="#1e1e1e",
+            activeforeground="white"
+        )
+        r_medium.pack(anchor="w", padx=20, pady=(2, 2))
+        
+        r_large = tk.Radiobutton(
+            dialog,
+            text="Précision maximale (large-v3 - ~3 Go, très lent sur processeur standard)",
+            variable=stt_var,
+            value="large-v3",
+            command=on_stt_change,
+            bg="#1e1e1e",
+            fg="#e0e0e0",
+            selectcolor="#333333",
+            activebackground="#1e1e1e",
+            activeforeground="white"
+        )
+        r_large.pack(anchor="w", padx=20, pady=(2, 15))
 
         # Section TTS (Synthèse vocale)
         tk.Label(dialog, text="🔊 SYNTHÈSE VOCALE (TTS) :", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 9, "bold")).pack(anchor="w", padx=20, pady=(5, 5))

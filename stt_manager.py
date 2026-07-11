@@ -231,8 +231,8 @@ class STTManager:
             audio_np = np.clip(audio_np, -1.0, 1.0)
             
             # Transcription directe via faster-whisper en passant le numpy array
-            # Si le modèle est "small", on lui donne un indice de contexte québécois / français canadien.
-            prompt = "Bonjour, c'est le Québec, au Canada." if self.model_name == "small" else "Bonjour."
+            # Si le modèle est "small", "medium" ou "large-v3", on lui donne un indice de contexte québécois / français canadien.
+            prompt = "Bonjour, c'est le Québec, au Canada." if self.model_name in ("small", "medium", "large-v3") else "Bonjour."
             segments, info = self.model.transcribe(
                 audio_np, 
                 beam_size=5, 
