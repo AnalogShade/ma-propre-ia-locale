@@ -207,3 +207,17 @@ def cleanup_on_exit():
     if _ollama_process is not None:
         stop_ollama(_ollama_process)
         _ollama_process = None
+
+def initialize_auto_start():
+    """Vérifie les réglages et démarre automatiquement Ollama si configuré."""
+    try:
+        from settings_manager import SettingsManager
+        from config import SETTINGS_FILE
+        settings = SettingsManager(SETTINGS_FILE)
+        enable_auto = settings.get_setting("enable_auto_ollama", True)
+        if enable_auto:
+            proc = start_ollama_if_needed()
+            if proc:
+                register_cleanup(proc)
+    except Exception as e:
+        print(f"[ANNA] Avertissement: Impossible d'initialiser le démarrage automatique d'Ollama : {e}")
