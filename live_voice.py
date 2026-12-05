@@ -3,7 +3,7 @@ import queue
 import re
 import threading
 from collections import deque
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from time import monotonic
@@ -17,6 +17,7 @@ from stt_manager import STTManager, SpeechConfirmation
 from tts_manager import TTSManager
 
 if TYPE_CHECKING:
+    from conversation_memory import ConversationContext, ConversationMemory, MemoryTurn
     from duplex_audio import DuplexAudio
 
 
@@ -52,12 +53,16 @@ class _VoiceReply:
 class LiveVoiceSession:
     """Traite l'entrée micro en continu, même pendant une réponse ou sa lecture."""
 
-    def __init__(self, stt: STTManager, tts: TTSManager, engine: AIEngine, memory: MemoryManager):
+    def __init__(
+        self, stt: STTManager, tts: TTSManager, engine: AIEngine, memory: MemoryManager,
+        *, conversation: Optional["ConversationMemory"] = None,
+    ):
         self.events: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._stt = stt
         self._tts = tts
         self._engine = engine
         self._memory = memory
+        self._conversation = conversation
         self._stopped = threading.Event()
         self._reply_lock = threading.Lock()
         self._reply: Optional[_VoiceReply] = None
@@ -186,6 +191,8 @@ class LiveVoiceSession:
                     active_turn = self._turn_id
                     interrupted = self._cancel_reply()
                     self.events.put(("state", "barge_in" if interrupted else "user_speaking"))
+                if self._conversation is not None:
+                    self._conversation.defer_background()
                 self._diagnose_activity(
                     "interruption" if interrupted else "speech_started",
                     audio, previous_phase, votes, turn=active_turn, source="voice", silero="confirmed",
@@ -235,16 +242,19 @@ class LiveVoiceSession:
                 if self._stopped.is_set():
                     return
                 if result.text:
-                    self._memory.add_message("user", result.text)
-                    self.events.put(("user", result.text))
-                    self._respond(turn_id, audio)
+                    turn_context = self._conversation.turn(result.text) if self._conversation is not None else nullcontext()
+                    with turn_context as turn:
+                        if turn is None:
+                            self._memory.add_message("user", result.text)
+                        self.events.put(("user", result.text))
+                        self._respond(turn_id, audio, turn)
                 self._publish_state(turn_id, "listening")
         except Exception as exc:
             if not self._stopped.is_set():
                 self.events.put(("error", str(exc)))
                 self.stop()
 
-    def _respond(self, turn_id: int, audio: "DuplexAudio") -> None:
+    def _respond(self, turn_id: int, audio: "DuplexAudio", turn: Optional["MemoryTurn"] = None) -> None:
         reply = _VoiceReply()
         with self._reply_lock:
             if self._stopped.is_set() or turn_id != self._turn_id:
@@ -255,14 +265,15 @@ class LiveVoiceSession:
         playback = threading.Thread(target=self._play_reply, args=(reply, audio), daemon=True)
         playback.start()
         try:
+            recalled = self._conversation.context_for(turn) if turn is not None and not turn.intent.explicit else None
             context = [
                 {"role": message["role"], "content": message["content"]}
-                for message in self._memory.get_context(10)
+                for message in (recalled.history if recalled is not None else self._memory.get_context(10))
                 if message.get("role") in ("user", "assistant")
                 and isinstance(message.get("content"), str)
                 and message["content"].strip()
             ]
-            asyncio.run(self._stream_reply(reply, context))
+            asyncio.run(self._stream_reply(reply, context, turn, recalled))
         finally:
             reply.phrases.put(None)
             playback.join()
@@ -305,11 +316,24 @@ class LiveVoiceSession:
         except Exception as exc:
             reply.playback_error = exc
 
-    async def _stream_reply(self, reply: _VoiceReply, context: list[dict[str, str]]) -> None:
+    async def _stream_reply(
+        self, reply: _VoiceReply, context: list[dict[str, str]],
+        turn: Optional["MemoryTurn"], recalled: Optional["ConversationContext"],
+    ) -> None:
         async def generate() -> None:
+            if turn is not None and turn.intent.explicit:
+                text = await self._conversation.explicit_reply(turn)
+                if not reply.cancelled.is_set():
+                    reply.phrases.put(text)
+                return
             pending = ""
-            assistant_name = self._memory.assistant_profile.get("nom", "Anna")
-            stream = self._engine.stream_voice_response(context, assistant_name, self._engine.model)
+            if recalled is None:
+                assistant_name = self._memory.assistant_profile.get("nom", "Anna")
+                stream = self._engine.stream_voice_response(context, assistant_name, self._engine.model)
+            else:
+                stream = self._engine.stream_voice_response(
+                    context, recalled.assistant_name, turn.model, memory_prompt=recalled.voice_prompt(),
+                )
             async with aclosing(stream):
                 async for text in stream:
                     if reply.cancelled.is_set():

@@ -1,183 +1,137 @@
 import re
-from config import MAX_RETRIEVED_FACTS, MIN_MEMORY_SCORE, CORE_MEMORY_IDS
+from dataclasses import dataclass
+
+from config import CORE_MEMORY_IDS, MAX_RETRIEVED_FACTS, MIN_MEMORY_SCORE
+from memory_rules import ASSISTANT, FACTS, USER, canonical_key, normalize, owner_hints, profile_topics
+
 
 STOP_WORDS = {
-    # Mots vides en français
-    "le", "la", "les", "de", "un", "une", "des", "est", "son", "ses", "ton", "tes", "je", 
-    "tu", "il", "elle", "nous", "vous", "ils", "elles", "mon", "ma", "mes", "ta", "sa", 
-    "dans", "sur", "avec", "par", "pour", "en", "qui", "que", "quoi", "dont", "où", 
-    "mais", "ou", "et", "donc", "or", "ni", "car", "a", "à", "y", "ne", "pas", "se", 
-    "ce", "cet", "cette", "ces", "du", "au", "aux", "parce", "qu", "d", "l", "s", "t", 
-    "m", "n", "c", "j", "qu'un", "qu'une", "qu'il", "qu'elle", "ont", "sont",
-    # Mots vides en anglais
-    "the", "a", "an", "and", "or", "but", "if", "then", "so", "to", "for", "in", "on", 
-    "at", "by", "with", "from", "of", "about", "as", "into", "like", "through", "after",
+    "le", "la", "les", "de", "un", "une", "des", "est", "son", "ses", "ton", "tes", "je",
+    "tu", "il", "elle", "nous", "vous", "mon", "ma", "mes", "ta", "sa", "toi", "moi", "me",
+    "dans", "sur", "avec", "par", "pour", "en", "qui", "que", "quoi", "dont", "ou", "mais",
+    "et", "donc", "or", "ni", "car", "ne", "pas", "se", "ce", "cet", "cette", "ces", "ca",
+    "du", "au", "aux", "parce", "ont", "sont", "as", "sais", "sait", "quelle", "quelles",
+    "quel", "quels", "peux", "pourrais", "dis", "donner", "comment", "veux", "faire", "tres",
+    "the", "an", "and", "or", "but", "if", "then", "so", "to", "of", "in", "on", "at", "by",
+    "with", "for", "from", "about", "as", "into", "through", "after",
+}
+_KEYWORD_FORMS = {
+    "musical": "musique", "musicale": "musique", "musicaux": "musique", "instruments": "instrument",
+    "preferee": "prefere", "preferes": "prefere", "preferees": "prefere", "preference": "prefere",
 }
 
-def extract_keywords(text):
-    """
-    Extrait les mots-clés uniques et normalisés d'une chaîne de caractères,
-    en supprimant la ponctuation et les mots vides.
-    """
-    if not text:
-        return set()
-    # Remplacer les caractères non-alphanumériques par des espaces
-    cleaned = re.sub(r"[^\w\s]", " ", text.lower())
-    words = cleaned.split()
-    return {w for w in words if w not in STOP_WORDS and len(w) > 1}
 
+def extract_keywords(text: str) -> set[str]:
+    return {_KEYWORD_FORMS.get(word, word) for word in normalize(text).split() if len(word) > 1 and word not in STOP_WORDS}
+
+
+@dataclass
 class RetrievedContext:
-    def __init__(self, injected_facts, ignored_count, keywords_detected, debug_details):
-        self.injected_facts = injected_facts
-        self.ignored_count = ignored_count
-        self.keywords_detected = keywords_detected
-        self.debug_details = debug_details
+    injected_facts: list[dict]
+    ignored_count: int
+    keywords_detected: list[str]
+    debug_details: list[dict]
+
 
 class MemoryRetriever:
-    def __init__(self):
-        pass
-
     def _normalize_memories(self, memory_sources):
-        """
-        Convertit les dictionnaires du MemoryManager (user_profile, assistant_profile, facts)
-        en une liste de fiches mémoire normalisées et structurées.
-        """
+        """Traite les variantes de clé des profils sans réécrire les anciens fichiers."""
         fiches = []
-        
-        # 1. Profil Utilisateur
-        user_profile = memory_sources.get("user_profile", {})
-        for k, v in user_profile.items():
-            tags = extract_keywords(k) | extract_keywords(str(v)) | {"user", k.lower()}
+        memory_index = memory_sources.get("index", {})
+        for category, default_tag in ((USER, "user"), (ASSISTANT, "assistant")):
+            profile = memory_sources.get(category, {})
+            index = memory_index.get(category, {})
+            by_key = {}
+            for key, value in profile.items():
+                if not isinstance(value, (str, bool, int, float)) or not str(value).strip():
+                    continue
+                canonical = canonical_key(category, key, str(value))
+                if not canonical:
+                    continue
+                # Une clé explicite prime sur un alias historique de description physique.
+                if canonical in by_key and key != canonical:
+                    continue
+                indexed = index.get(canonical, {})
+                tags = extract_keywords(f"{key} {canonical} {value}") | set(indexed.get("terms", ())) | {default_tag}
+                label = f"{canonical.replace('_', ' ')} : {value}"
+                evidence = indexed.get("evidence")
+                if isinstance(evidence, str) and evidence:
+                    label += f" (propos de l’humain : « {evidence} »)"
+                by_key[canonical] = {
+                    "id": f"{category}_{canonical}", "key": canonical, "category": category,
+                    "tags": tags, "importance": 1, "value": str(value),
+                    "text": label,
+                }
+            fiches.extend(by_key.values())
+
+        fact_index = memory_index.get(FACTS, {})
+        for key, fact in memory_sources.get("facts", {}).items():
+            if not isinstance(fact, dict) or not key.strip():
+                continue
+            value = fact.get("value")
+            if not isinstance(value, str) or not value.strip():
+                continue
+            count = fact.get("count", 1)
+            importance = min(max(count, 1), 5) if isinstance(count, int) else 1
             fiches.append({
-                "id": f"user_profile_{k}",
-                "category": "user_profile",
-                "tags": list(tags),
-                "importance": 1,
-                "text": f"Son {k} est {v}"
+                "id": f"{FACTS}_{key}", "key": key, "category": FACTS,
+                "tags": extract_keywords(f"{key} {value}") | set(fact_index.get(key, {}).get("terms", ())),
+                "importance": importance, "value": value, "text": f"{key.replace('_', ' ')} : {value}",
             })
-            
-        # 2. Profil Assistant (Anna)
-        assistant_profile = memory_sources.get("assistant_profile", {})
-        for k, v in assistant_profile.items():
-            tags = extract_keywords(k) | extract_keywords(str(v)) | {"assistant", k.lower()}
-            fiches.append({
-                "id": f"assistant_profile_{k}",
-                "category": "assistant_profile",
-                "tags": list(tags),
-                "importance": 1,
-                "text": f"Ton/Ta {k} : {v}"
-            })
-            
-        # 3. Faits à long terme
-        facts = memory_sources.get("facts", {})
-        for k, v in facts.items():
-            val_text = v.get("value", "")
-            count = v.get("count", 1)
-            # Garde-fou 1 : Plafonnement de l'importance
-            importance = min(count, 5)
-            tags = extract_keywords(k) | extract_keywords(val_text) | {"fact"}
-            fiches.append({
-                "id": f"long_term_facts_{k}",
-                "category": "long_term_facts",
-                "tags": list(tags),
-                "importance": importance,
-                "text": val_text
-            })
-            
         return fiches
 
-    def retrieve(self, user_message, memory_sources):
-        """
-        Analyse le message utilisateur, calcule la pertinence de chaque fiche mémoire
-        et retourne le contexte sélectionné.
-        """
-        # Étape 1 : Normalisation
+    def retrieve(self, user_message, memory_sources, *, previous_query=""):
+        """Sélectionne les faits avec un indice de sujet et une correspondance de contenu."""
         fiches = self._normalize_memories(memory_sources)
-        
-        # Étape 2 : Extraction des mots-clés du message utilisateur
-        query_keywords = extract_keywords(user_message)
-        query_lower = user_message.lower()
-        
-        # Étape 3 : Scoring avec garde-fous
-        scored_fiches = []
-        debug_details = []
-        
-        for f in fiches:
-            # Ne pas scorer les fiches CORE permanentes (elles sont traitées à part)
-            if f["id"] in CORE_MEMORY_IDS:
+        assistant_name = str(memory_sources.get(ASSISTANT, {}).get("nom", "Anna"))
+        text = normalize(user_message)
+        topics = profile_topics(user_message)
+        owners = owner_hints(user_message, topics, assistant_name)
+        query_keywords = extract_keywords(user_message) | extract_keywords(" ".join(topics))
+
+        short_follow_up = text.replace(normalize(assistant_name), "toi") if assistant_name else text
+        if previous_query and re.fullmatch(r"(?:et |pour |et pour )?(?:toi|moi)(?: alors)?", short_follow_up):
+            topics = profile_topics(previous_query)
+            query_keywords.update(extract_keywords(previous_query))
+            query_keywords.update(extract_keywords(" ".join(topics)))
+
+        overview = len(owners) == 1 and bool(re.search(
+            r"\b(?:sais (?:tu )?|connais (?:tu )?|souviens tu) (?:de |sur |a propos de )?(?:moi|toi)\b",
+            text,
+        ))
+        core = [fact for fact in fiches if fact["id"] in CORE_MEMORY_IDS]
+        scoped = len(owners) == 1
+        scored = []
+        for fact in fiches:
+            if fact["id"] in CORE_MEMORY_IDS:
                 continue
-                
-            lexical_score = 0
+            category = fact["category"]
+            if scoped and category not in owners and (category != FACTS or topics):
+                continue
+            matched_tags = query_keywords & fact["tags"]
+            matched_text = query_keywords & extract_keywords(fact["text"])
+            topic_match = fact["key"] in topics and category != FACTS
+            if not (matched_tags or matched_text or topic_match or (overview and category in owners)):
+                continue
+            score = len(matched_tags) * 3 + len(matched_text) * 2 + fact["importance"]
             reasons = []
-            
-            # +3 par mot-clé correspondant à un tag
-            matched_tags = []
-            for kw in query_keywords:
-                if kw in f["tags"]:
-                    lexical_score += 3
-                    matched_tags.append(kw)
             if matched_tags:
-                reasons.append(f"tags: {', '.join(matched_tags)}")
-                
-            # +2 par mot-clé présent dans le texte
-            text_words = set(re.sub(r"[^\w\s]", " ", f["text"].lower()).split())
-            matched_text = []
-            for kw in query_keywords:
-                if kw in text_words:
-                    lexical_score += 2
-                    matched_text.append(kw)
+                reasons.append("tags: " + ", ".join(sorted(matched_tags)))
             if matched_text:
-                reasons.append(f"texte: {', '.join(matched_text)}")
-                
-            # +1 si catégorie liée
-            category_bonus = False
-            query_words = set(re.sub(r"[^\w\s]", " ", query_lower).split())
-            if f["category"] == "assistant_profile":
-                if any(w in query_words for w in ["tu", "toi", "te", "ton", "tes", "anna"]):
-                    lexical_score += 1
-                    category_bonus = True
-            elif f["category"] in ("user_profile", "long_term_facts"):
-                if any(w in query_words for w in ["je", "moi", "me", "mon", "ma", "mes", "louis"]):
-                    lexical_score += 1
-                    category_bonus = True
-            if category_bonus:
-                reasons.append(f"catégorie {f['category']}")
-                
-            # Garde-fou 2 : Pas d'importance appliquée si score lexical est nul
-            if lexical_score > 0:
-                final_score = lexical_score + f["importance"]
-                reasons.append(f"importance: +{f['importance']}")
-            else:
-                final_score = 0
-                
-            if final_score >= MIN_MEMORY_SCORE:
-                scored_fiches.append((final_score, f, reasons))
-                
-        # Trier par score décroissant, puis par importance
-        scored_fiches.sort(key=lambda x: (x[0], x[1]["importance"]), reverse=True)
-        
-        # Sélectionner les N meilleures fiches dynamiques
-        selected_dynamic = scored_fiches[:MAX_RETRIEVED_FACTS]
-        
-        # Étape 4 : Extraction du noyau permanent de base (Core Memory)
-        core_fiches = [f for f in fiches if f["id"] in CORE_MEMORY_IDS]
-        
-        # Assembler la liste finale (Core + Dynamic)
-        injected_facts = list(core_fiches)
-        for score, f, reasons in selected_dynamic:
-            injected_facts.append(f)
-            debug_details.append({
-                "id": f["id"],
-                "score": score,
-                "reasons": reasons
-            })
-            
-        # Nombre de faits ignorés
-        ignored_count = len(fiches) - len(injected_facts)
-        
+                reasons.append("texte: " + ", ".join(sorted(matched_text)))
+            if category in owners:
+                score += 1
+                reasons.append(f"catégorie {category}")
+            if topic_match:
+                score += 5
+                reasons.append("attribut demandé")
+            if score >= MIN_MEMORY_SCORE:
+                scored.append((score, fact, reasons))
+
+        scored.sort(key=lambda item: (item[0], item[1]["importance"]), reverse=True)
+        selected = scored[:MAX_RETRIEVED_FACTS]
+        injected = [*core, *(fact for _, fact, _ in selected)]
         return RetrievedContext(
-            injected_facts=injected_facts,
-            ignored_count=ignored_count,
-            keywords_detected=list(query_keywords),
-            debug_details=debug_details
+            injected, len(fiches) - len(injected), sorted(query_keywords),
+            [{"id": fact["id"], "score": score, "reasons": reasons} for score, fact, reasons in selected],
         )

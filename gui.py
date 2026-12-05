@@ -921,6 +921,7 @@ class AnnaGUI:
         self.current_tts_tag = None
         self.live_voice_session = LiveVoiceSession(
             self.live_stt_manager, self.tts_manager, self.engine, self.memory,
+            conversation=self.ctrl.conversation,
         )
         self.set_input_state(False)
         self.mic_button.config(state="disabled")

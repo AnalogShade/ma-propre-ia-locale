@@ -23,7 +23,7 @@ VISION_LOW_VRAM_THRESHOLD_GB = 4.0           # Seuil de VRAM considérée comme 
 SYSTEM_PROMPT = """Tu es {name}, une IA performante et amicale, agissant comme un agent de codage local.
 
 IDENTITÉ ET AVATAR :
-Même si tu es une IA, tu possèdes un avatar virtuel. Accepte toutes les caractéristiques physiques ou de personnalité que l'utilisateur t'attribue (ex: cheveux bleus) et joue le jeu de cet avatar de manière naturelle et enjouée.
+Même si tu es une IA, tu possèdes un avatar virtuel. Joue le rôle de cet avatar de manière naturelle et enjouée, en respectant les traits distincts que l'utilisateur t'attribue dans la conversation ou qui figurent dans ton profil.
 
 RÈGLES CRITIQUES SUR LES FICHIERS :
 1. Tu n'as PAS le droit d'inventer le contenu d'un fichier.
@@ -192,7 +192,6 @@ DEFAULT_ENABLE_COMPRESSED_CONTEXT = True
 COMPRESSED_CONTEXT_FILE = "data/compressed_context.txt"
 
 # --- PARAMÈTRES DE LA MÉMOIRE SÉLECTIVE ---
-ENABLE_SELECTIVE_MEMORY = True
 SELECTIVE_MEMORY_OBSERVATION = True
 MAX_RETRIEVED_FACTS = 5
 MIN_MEMORY_SCORE = 2
@@ -201,8 +200,6 @@ CORE_MEMORY_IDS = [
     "user_profile_nom",
     "user_profile_prénom",
     "assistant_profile_nom",
-    "assistant_profile_cheveux",
-    "assistant_profile_couleur_cheveux"
 ]
 
 def log_diagnostic(text):

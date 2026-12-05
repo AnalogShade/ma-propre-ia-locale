@@ -1,13 +1,9 @@
-import threading
+import asyncio
 import os
 import time
-import ollama
-from config import (
-    SETTINGS_FILE, DEFAULT_MODEL_NAME, 
-    SELECTIVE_MEMORY_OBSERVATION, ENABLE_SELECTIVE_MEMORY,
-    DEFAULT_HISTORY_CONTEXT_SIZE, DEFAULT_ENABLE_COMPRESSED_CONTEXT,
-    COMPRESSED_CONTEXT_FILE, CONTEXT_WINDOW
-)
+from config import SETTINGS_FILE, DEFAULT_MODEL_NAME, SELECTIVE_MEMORY_OBSERVATION
+from conversation_memory import ConversationMemory
+from memory_rules import FACTS, USER, should_learn
 from settings_manager import SettingsManager
 from ai_engine import AIEngine
 from memory_manager import MemoryManager
@@ -15,7 +11,6 @@ from file_manager import FileManager
 from intent_router import IntentRouter
 from code_editor import CodeEditor
 from image_generation_manager import ImageGenerationManager
-from memory_retriever import MemoryRetriever
 from command_runner import CommandRunner
 
 class AgentController:
@@ -46,7 +41,7 @@ class AgentController:
         self.router.model = saved_model
         
         self.editor = CodeEditor()
-        self.retriever = MemoryRetriever()
+        self.conversation = ConversationMemory(self.memory, self.engine, self.settings)
         self.command_runner = CommandRunner(self)
         
         # 3. Initialisation du gestionnaire de génération d'images (MVC)
@@ -117,128 +112,9 @@ class AgentController:
         return target_model
 
     def clear_history(self):
-        """Efface l'historique court terme en mémoire."""
-        self.memory.clear()
-        if os.path.exists(COMPRESSED_CONTEXT_FILE):
-            try:
-                os.remove(COMPRESSED_CONTEXT_FILE)
-            except Exception:
-                pass
-        self.settings.set_setting("last_consolidated_count", 0)
+        self.conversation.clear_history()
 
-    def _trigger_context_consolidation(self, older_count):
-        """Lance une consolidation asynchrone en arrière-plan."""
-        def task():
-            try:
-                last_consolidated = self.settings.get_setting("last_consolidated_count", 0)
-                new_messages_slice = self.memory.history[last_consolidated:older_count]
-                
-                # Lire l'ancien tampon
-                old_buffer = ""
-                if os.path.exists(COMPRESSED_CONTEXT_FILE):
-                    try:
-                        with open(COMPRESSED_CONTEXT_FILE, "r", encoding="utf-8") as f:
-                            old_buffer = f.read().strip()
-                    except Exception:
-                        pass
-                
-                # Formater les nouveaux messages (en nettoyant les blocs de code volumineux)
-                import re
-                new_messages_text = ""
-                for msg in new_messages_slice:
-                    role_display = "Vous" if msg["role"] == "user" else "Anna"
-                    timestamp = msg.get("timestamp", "")
-                    ts_display = f" [{timestamp}]" if timestamp else ""
-                    
-                    content = msg.get("content", "")
-                    if content:
-                        content = re.sub(r"<<<<<<< SEARCH.*?>>>>>>> REPLACE", "[Bloc de modification de code]", content, flags=re.DOTALL)
-                        content = re.sub(r"<<<<<<< CREATE.*?>>>>>>> CREATE", "[Bloc de création de fichier]", content, flags=re.DOTALL)
-                        content = re.sub(r"<<<<<<< EXECUTE_COMMAND.*?>>>>>>> EXECUTE_COMMAND", "[Bloc d'exécution de commande]", content, flags=re.DOTALL)
-                        content = re.sub(r"FILE:\s*\S+", "", content)
-                        
-                    new_messages_text += f"{ts_display} {role_display} : {content}\n"
-                
-                # Construire le prompt de consolidation
-                prompt = f"""Tu es un outil d'archivage et de compression de contexte. 
-Voici le tampon de contexte compressé précédent : 
-[ANCIEN TAMPON]
-{old_buffer if old_buffer else "(Aucun ancien tampon)"}
-
-Voici les nouveaux messages échangés depuis la dernière mise à jour :
-[NOUVEAUX MESSAGES]
-{new_messages_text}
-
-Met à jour et remplace le tampon en fusionnant ces informations. Le nouveau tampon doit conserver :
-- Les décisions importantes prises durant la conversation.
-- Les projets en cours et conclusions techniques.
-- Les préférences de l'utilisateur découvertes.
-- L'état général de la discussion.
-
-Règles strictes :
-1. Reste extrêmement factuel et concis (budget de 100 à 300 mots maximum).
-2. Renvoie UNIQUEMENT le nouveau tampon sous forme de liste de points clés (bullet points), sans formules de politesse ni bavardage.
-"""
-                target_model = self.engine.model
-                print(f"[CONSOLIDATION] Consolidation en cours de {len(new_messages_slice)} messages...")
-                
-                response = ollama.chat(
-                    model=target_model,
-                    messages=[{"role": "user", "content": prompt}]
-                )
-                
-                new_buffer = response.get("message", {}).get("content", "").strip()
-                
-                # Nettoyer d'éventuels blocs de réflexion générés par le modèle lors de la consolidation
-                if "<think>" in new_buffer:
-                    parts = new_buffer.split("<think>", 1)
-                    before = parts[0]
-                    rest = parts[1]
-                    if "</think>" in rest:
-                        new_buffer = before + rest.split("</think>", 1)[1]
-                    else:
-                        new_buffer = before
-                    new_buffer = new_buffer.strip()
-                
-                if new_buffer:
-                    # Sauvegarder
-                    os.makedirs(os.path.dirname(COMPRESSED_CONTEXT_FILE), exist_ok=True)
-                    with open(COMPRESSED_CONTEXT_FILE, "w", encoding="utf-8") as f:
-                        f.write(new_buffer)
-                    
-                    # Mettre à jour l'index de consolidation
-                    self.settings.set_setting("last_consolidated_count", older_count)
-                    print(f"[CONSOLIDATION SUCCÈS] Tampon mis à jour. Index consolidé : {older_count}")
-                else:
-                    print("[CONSOLIDATION WARNING] Le modèle a renvoyé un tampon vide, annulation.")
-                    
-            except Exception as e:
-                print(f"[CONSOLIDATION ERROR] Échec de la consolidation du contexte : {e}")
-
-        threading.Thread(target=task, daemon=True).start()
-
-    def _trigger_background_memory_task(self, user_msg, sys_trace_callback=None):
-        """Lance une tâche asynchrone en tâche de fond pour l'extraction de faits en mémoire."""
-        def task():
-            if sys_trace_callback:
-                sys_trace_callback(f"[Appel LLM] Lancement : extraction de faits (Arrière-plan)\n  - Modèle : {self.engine.model}\n  - Rôle : extract_fact")
-            start_time = time.time()
-            try:
-                fact = self.engine.extract_fact(user_msg)
-                duration = time.time() - start_time
-                if sys_trace_callback:
-                    fact_str = str(fact)
-                    display_fact = fact_str if len(fact_str) <= 500 else fact_str[:500] + "\n[... TRONQUÉ ...]"
-                    sys_trace_callback(f"[Appel LLM] Terminé : extraction de faits (Durée : {duration:.2f}s)\n  - Fait extrait : {display_fact}")
-                if fact:
-                    self.memory.process_extracted_fact(fact)
-            except Exception as e:
-                duration = time.time() - start_time
-                if sys_trace_callback:
-                    sys_trace_callback(f"[Appel LLM] Échec : extraction de faits (Durée : {duration:.2f}s) - Erreur : {e}")
-                print(f"[CONTROLLER WARNING] Échec de l'extraction de faits en arrière-plan : {e}")
-                
-        threading.Thread(target=task, daemon=True).start()
+    _should_extract_facts = staticmethod(should_learn)
 
     def process_slash_command(self, msg):
         """
@@ -320,15 +196,27 @@ Règles strictes :
             
         return {"handled": True, "action": "unknown", "message": f"Commande slash inconnue : {cmd}"}
 
-    def process_user_message_sync(self, user_input, images=None, chunk_callback=None, status_callback=None, on_start_callback=None, sys_trace_callback=None):
-        """
-        Traite un message utilisateur en langage naturel de manière synchrone.
-        Retourne un dictionnaire unifié contenant les résultats IA et système.
-        """
-        # 0. Interception sémantique si le mode génération d'images est actif (LLM-First)
-        if hasattr(self, 'image_manager') and self.image_manager.is_active():
+    def process_user_message_sync(self, user_input, images=None, chunk_callback=None,
+                                  status_callback=None, on_start_callback=None, sys_trace_callback=None):
+        """Traite un message écrit ou dicté et partage son tour de mémoire avec le direct."""
+        if hasattr(self, "image_manager") and self.image_manager.is_active():
             return self.image_manager.process_user_message(user_input, self.engine)
 
+        with self.conversation.turn(user_input) as turn:
+            if turn.intent.explicit:
+                if status_callback:
+                    status_callback("Mise à jour de la mémoire...")
+                if on_start_callback:
+                    on_start_callback()
+                response = asyncio.run(self.conversation.explicit_reply(turn))
+                self.memory.add_message("assistant", response)
+                return {"type": "ai_response", "content": response}
+            return self._respond_to_message(
+                turn, images, chunk_callback, status_callback, on_start_callback, sys_trace_callback,
+            )
+
+    def _respond_to_message(self, turn, images, chunk_callback, status_callback, on_start_callback, sys_trace_callback):
+        user_input = turn.message
         original_system_prompt = self.engine.system_prompt
         plan_text = ""
 
@@ -341,11 +229,6 @@ Règles strictes :
         if status_callback:
             status_callback("Préparation du contexte...")
 
-        # 1. Lancement de l'extraction de faits en tâche de fond
-        if sys_trace_callback:
-            sys_trace_callback("[Mémoire] Lancement de l'extraction de faits en tâche de fond...")
-        self._trigger_background_memory_task(user_input, sys_trace_callback=sys_trace_callback)
-        
         # 2. Détection d'intention sémantique via IntentRouter (LLM-First)
         if sys_trace_callback:
             sys_trace_callback("[Routage] Analyse de l'intention sémantique via IntentRouter...")
@@ -355,7 +238,6 @@ Règles strictes :
             
         if intent_result.get("handled"):
             # Enregistrement système dans la mémoire pour préserver l'historique court terme
-            self.memory.add_message("user", user_input)
             self.memory.add_message("assistant", intent_result.get("system_context"))
             prep_duration = time.time() - start_context_prep
             if sys_trace_callback:
@@ -426,16 +308,14 @@ Règles strictes :
                     "message": msg
                 }
             
-        # Récupération sélective de la mémoire (mode observation)
-        if sys_trace_callback:
-            sys_trace_callback("[Mémoire] Récupération sélective dans la mémoire à court et long terme...")
-        memory_sources = {
-            "user_profile": self.memory.user_profile,
-            "assistant_profile": self.memory.assistant_profile,
-            "facts": self.memory.facts
-        }
-        retrieved = self.retriever.retrieve(user_input, memory_sources)
-        
+        memory_context = self.conversation.context_for(turn)
+        retrieved = memory_context.retrieved
+        user_summary = memory_context.user_summary
+        assistant_summary = memory_context.assistant_summary
+        compressed_context = memory_context.compressed_context
+        assistant_name = memory_context.assistant_name
+        context = memory_context.history
+
         if SELECTIVE_MEMORY_OBSERVATION:
             from config import CORE_MEMORY_IDS
             dynamic_selected_count = len([f for f in retrieved.injected_facts if f["id"] not in CORE_MEMORY_IDS])
@@ -460,55 +340,8 @@ Règles strictes :
                         details_list.append(f"    • {item['id']} | score {item['score']} | raisons : {', '.join(item['reasons'])}")
                     sys_trace_callback("[Mémoire] Détails des faits dynamiques sélectionnés :\n" + "\n".join(details_list))
 
-        # 4. Appel de l'IA principal
-        if ENABLE_SELECTIVE_MEMORY:
-            # Construire des résumés à partir des fiches sélectionnées par le retriever
-            user_facts = [f for f in retrieved.injected_facts if f["category"] in ("user_profile", "long_term_facts")]
-            if user_facts:
-                user_summary = "\n--- CE QUE TU SAIS SUR L'HUMAIN (Louis) ---\n"
-                profile_facts = [f for f in user_facts if f["category"] == "user_profile"]
-                long_facts = [f for f in user_facts if f["category"] == "long_term_facts"]
-                for f in profile_facts:
-                    user_summary += f"- {f['text']}\n"
-                if long_facts:
-                    user_summary += "\nFaits marquants et préférences :\n"
-                    for f in long_facts:
-                        user_summary += f"- {f['text']}\n"
-                user_summary += "--- FIN DES CONNAISSANCES ---\n"
-            else:
-                user_summary = ""
-                
-            assistant_facts = [f for f in retrieved.injected_facts if f["category"] == "assistant_profile"]
-            if assistant_facts:
-                assistant_summary = "\n--- TON IDENTITÉ ET TES TRAITS ---\n"
-                for f in assistant_facts:
-                    assistant_summary += f"- {f['text']}\n"
-                assistant_summary += "--- FIN DE TON IDENTITÉ ---\n"
-            else:
-                assistant_summary = ""
-        else:
-            # Comportement d'origine préservé
-            user_summary = self.memory.get_user_info_summary()
-            assistant_summary = self.memory.get_assistant_info_summary()
-
         files_context = self.files.get_context_for_ai()
-        assistant_name = self.memory.assistant_profile.get("nom", "Anna")
-        
-        # Récupération de la configuration dynamique du contexte
-        context_size = self.settings.get_setting("history_context_size", DEFAULT_HISTORY_CONTEXT_SIZE)
-        enable_compressed = self.settings.get_setting("enable_compressed_context", DEFAULT_ENABLE_COMPRESSED_CONTEXT)
-        
-        compressed_context = ""
-        if enable_compressed and os.path.exists(COMPRESSED_CONTEXT_FILE):
-            try:
-                with open(COMPRESSED_CONTEXT_FILE, "r", encoding="utf-8") as f:
-                    compressed_context = f.read().strip()
-            except Exception as e:
-                print(f"[CONTROLLER WARNING] Impossible de lire le tampon de contexte : {e}")
-        
-        self.memory.add_message("user", user_input)
-        context = self.memory.get_context(context_size)
-        
+
         # === ÉTAPE 1 : DÉTECTION ADAPTATIVE DU CONTEXTE (SQUELETTE DE LA PHASE 1) ===
         intent_action = intent_result.get("action") if isinstance(intent_result, dict) else None
         semantic_intent = intent_result.get("semantic_intent") if isinstance(intent_result, dict) else None
@@ -546,35 +379,19 @@ Règles strictes :
             compressed_context = ""
             
             # 4. Filtrage de la mémoire utilisateur / faits du projet
-            if ENABLE_SELECTIVE_MEMORY:
-                technical_keywords = {"projet", "code", "python", "jeu", "tic-tac-toe", "tic tac toe", "main.py", "boucle", "développer"}
-                pruned_user_facts = []
-                for f in retrieved.injected_facts:
-                    if f["category"] in ("user_profile", "long_term_facts"):
-                        text_lower = f["text"].lower()
-                        if any(kw in text_lower for kw in technical_keywords) or any(kw in f["id"].lower() for kw in technical_keywords):
-                            pruned_user_facts.append(f)
-                pruned_user_facts_count = len(pruned_user_facts)
-                if pruned_user_facts:
-                    user_summary = "\n--- CE QUE TU SAIS SUR LE PROJET (Technique) ---\n"
-                    for f in pruned_user_facts:
-                        user_summary += f"- {f['text']}\n"
-                    user_summary += "--- FIN DES CONNAISSANCES ---\n"
-                else:
-                    user_summary = ""
-            else:
-                lines = user_summary.splitlines()
-                technical_keywords = {"projet", "code", "python", "jeu", "tic-tac-toe", "tic tac toe", "main.py", "boucle", "développer"}
-                pruned_lines = []
-                for line in lines:
-                    if any(kw in line.lower() for kw in technical_keywords):
-                        pruned_lines.append(line)
-                pruned_user_facts_count = len(pruned_lines)
-                if pruned_lines:
-                    user_summary = "\n--- CE QUE TU SAIS SUR LE PROJET (Technique) ---\n" + "\n".join(pruned_lines) + "\n--- FIN DES CONNAISSANCES ---\n"
-                else:
-                    user_summary = ""
-            
+            technical_keywords = {"projet", "code", "python", "jeu", "tic-tac-toe", "tic tac toe", "main.py", "boucle", "développer"}
+            project_facts = [
+                fact["text"] for fact in retrieved.injected_facts
+                if fact["category"] in (USER, FACTS)
+                and any(word in fact["text"].lower() or word in fact["id"].lower() for word in technical_keywords)
+            ]
+            pruned_user_facts_count = len(project_facts)
+            user_summary = ""
+            if project_facts:
+                user_summary = "\n--- CE QUE TU SAIS SUR LE PROJET (Technique) ---\n"
+                user_summary += "\n".join(f"- {fact}" for fact in project_facts)
+                user_summary += "\n--- FIN DES CONNAISSANCES ---\n"
+
             # 5. Élagage et réduction de l'historique de discussion
             recent_history = self.memory.get_context(5)
             pruned_history = []
@@ -689,7 +506,7 @@ Règles strictes :
         if sys_trace_callback:
             sys_trace_callback("[Prompt] Composition et dimensionnement du prompt final :")
             sys_trace_callback(f"  - Instructions système de base : {sys_chars} caractères")
-            sys_trace_callback(f"  - Profil utilisateur (Louis)  : {user_summary_chars} caractères")
+            sys_trace_callback(f"  - Contexte des souvenirs     : {user_summary_chars} caractères")
             sys_trace_callback(f"  - Profil assistant (Anna)      : {assistant_summary_chars} caractères")
             sys_trace_callback(f"  - Fichiers projet chargés      : {files_chars} caractères ({open_files_count} fichier(s) ouvert(s))")
             sys_trace_callback(f"  - Historique de discussion     : {history_chars} caractères ({history_msg_count} messages)")
@@ -738,14 +555,6 @@ Règles strictes :
         if status_callback:
             status_callback("Finalisation...")
             
-        # Déclencheur du tampon de contexte compressé
-        older_messages = self.memory.history[:-context_size]
-        older_count = len(older_messages)
-        last_consolidated = self.settings.get_setting("last_consolidated_count", 0)
-        
-        if enable_compressed and older_count >= 5 and (older_count - last_consolidated) >= 5:
-            self._trigger_context_consolidation(older_count)
-        
         if not response:
             self.engine.system_prompt = original_system_prompt
             user_name = self.memory.user_profile.get("prénom", "Louis")

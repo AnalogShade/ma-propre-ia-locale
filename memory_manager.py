@@ -1,139 +1,379 @@
 import json
 import os
+import tempfile
+from dataclasses import dataclass
 from datetime import datetime
-from config import (
-    HISTORY_FILE, USER_PROFILE_FILE, 
-    ASSISTANT_PROFILE_FILE, FACTS_FILE, 
-    MAX_HISTORY, CONTEXT_WINDOW
-)
+from pathlib import Path
+from threading import RLock
+
+from config import ASSISTANT_PROFILE_FILE, COMPRESSED_CONTEXT_FILE, CONTEXT_WINDOW, FACTS_FILE, HISTORY_FILE, MAX_HISTORY, USER_PROFILE_FILE
+from memory_rules import ASSISTANT, FACTS, USER, canonical_key, normalize, owner_hints, profile_topics
+
+
+_METADATA_KEY = "_memoire"
+_FILES = {USER: USER_PROFILE_FILE, ASSISTANT: ASSISTANT_PROFILE_FILE, FACTS: FACTS_FILE}
+
+
+@dataclass(frozen=True)
+class MemoryChange:
+    category: str
+    key: str
+    value: str | None  # None signifie que le souvenir doit être oublié.
+    search_terms: tuple[str, ...] = ()
+    evidence: str = ""
+
+
+@dataclass(frozen=True)
+class SummaryBatch:
+    previous: str
+    messages: list[dict]
+    through: int
+    generation: int
+
 
 class MemoryManager:
+    """Stocke l’historique et les profils JSON, avec des écritures atomiques par fichier."""
+
     def __init__(self):
-        # Initialisation des structures de données
+        self._lock = RLock()
+        self._history_path = Path(HISTORY_FILE).resolve()
+        self._profile_paths = {category: Path(filename).resolve() for category, filename in _FILES.items()}
+        self._legacy_summary_path = Path(COMPRESSED_CONTEXT_FILE).resolve()
+        self._summary_path = self._legacy_summary_path.with_suffix(".json")
+        self._unreadable = set()
+        self._generation = 0
         self.history = []
         self.user_profile = {}
         self.assistant_profile = {}
         self.facts = {}
-        
-        # Chargement de tous les fichiers
+        self._metadata = {}
+        self._last_id = 0
         self.load_all()
 
-    def _load_file(self, file_path, default_value):
-        if os.path.exists(file_path):
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except Exception as e:
-                print(f"Erreur chargement {file_path}: {e}")
-        return default_value
-
-    def _save_file(self, file_path, data):
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    def _load_file(self, path, default):
         try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-        except Exception as e:
-            print(f"Erreur sauvegarde {file_path}: {e}")
+            with path.open(encoding="utf-8") as stream:
+                data = json.load(stream)
+            if isinstance(data, type(default)):
+                return data
+            raise ValueError("format JSON inattendu")
+        except FileNotFoundError:
+            return default
+        except (OSError, ValueError) as exc:
+            self._unreadable.add(path)
+            print(f"[Mémoire] Lecture de {path.name} impossible ({exc}).")
+            return default
+
+    @staticmethod
+    def _write_file(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+                json.dump(data, stream, ensure_ascii=False, indent=4)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+    def _save_file(self, path, data):
+        if path in self._unreadable:
+            raise OSError(f"{path.name} est illisible. Sa copie d’origine est conservée.")
+        self._write_file(path, data)
 
     def load_all(self):
-        self.history = self._load_file(HISTORY_FILE, [])
-        self.user_profile = self._load_file(USER_PROFILE_FILE, {})
-        self.assistant_profile = self._load_file(ASSISTANT_PROFILE_FILE, {})
-        self.facts = self._load_file(FACTS_FILE, {})
+        with self._lock:
+            self._unreadable.clear()
+            for category, path in self._profile_paths.items():
+                data = self._load_file(path, {})
+                metadata = data.pop(_METADATA_KEY, {})
+                self._metadata[category] = {
+                    key: row for key, row in metadata.items() if isinstance(row, dict)
+                } if isinstance(metadata, dict) else {}
+                self._set_category(category, data)
 
-    def add_message(self, role, content):
-        """Ajoute un message à l'historique court terme."""
-        self.history.append({"role": role, "content": content, "timestamp": str(datetime.now())})
-        
-        # Limite la taille de l'historique brut
-        if len(self.history) > MAX_HISTORY:
-            self.history = self.history[-MAX_HISTORY:]
-            
-        self._save_file(HISTORY_FILE, self.history)
+            self._summary = self._load_file(self._summary_path, {})
+            if not self._summary and self._legacy_summary_path.is_file():
+                try:
+                    self._summary = {"text": self._legacy_summary_path.read_text(encoding="utf-8"), "through": 0}
+                except (OSError, UnicodeError) as exc:
+                    print(f"[Mémoire] Ancien résumé illisible ({exc}).")
 
-    def update_user_profile(self, key, value):
-        self.user_profile[key] = value
-        self._save_file(USER_PROFILE_FILE, self.user_profile)
+            loaded_history = self._load_file(self._history_path, [])[-MAX_HISTORY:]
+            self.history = []
+            last_history_id = 0
+            for row in loaded_history:
+                if not isinstance(row, dict) or not isinstance(row.get("role"), str):
+                    continue
+                message_id = row.get("message_id")
+                if not isinstance(message_id, int) or message_id <= last_history_id:
+                    message_id = last_history_id + 1
+                self.history.append({**row, "message_id": message_id})
+                last_history_id = message_id
 
-    def update_assistant_profile(self, key, value):
-        self.assistant_profile[key] = value
-        self._save_file(ASSISTANT_PROFILE_FILE, self.assistant_profile)
+            revisions = (
+                row.get("message_id") for scope in self._metadata.values() for row in scope.values()
+            )
+            self._last_id = max(
+                self._last_id, last_history_id, self._summary_cursor(), *(value for value in revisions if isinstance(value, int)),
+            )
 
-    def add_fact(self, key, value):
-        """Ajoute un fait ou incrémente son compteur s'il existe déjà."""
-        if key in self.facts:
-            self.facts[key]["count"] += 1
-            self.facts[key]["last_seen"] = str(datetime.now())
+    def _set_category(self, category, data):
+        if category == FACTS:
+            self.facts = data
+        elif category == USER:
+            self.user_profile = data
         else:
-            self.facts[key] = {
-                "value": value,
-                "count": 1,
-                "first_seen": str(datetime.now()),
-                "last_seen": str(datetime.now())
+            self.assistant_profile = data
+
+    def _data_for(self, category):
+        return {USER: self.user_profile, ASSISTANT: self.assistant_profile, FACTS: self.facts}[category]
+
+    def sources(self):
+        """Retourne un instantané utilisable pendant qu’un autre fil enregistre un souvenir."""
+        with self._lock:
+            index = {
+                category: {
+                    key: {
+                        "terms": tuple(term for term in record["search_terms"] if isinstance(term, str)),
+                        "evidence": record.get("evidence", ""),
+                    } for key, record in scope.items() if isinstance(record.get("search_terms"), (list, tuple))
+                } for category, scope in self._metadata.items()
             }
-        self._save_file(FACTS_FILE, self.facts)
+            return {
+                USER: dict(self.user_profile), ASSISTANT: dict(self.assistant_profile),
+                "facts": dict(self.facts), "index": index,
+            }
+
+    def add_message(self, role, content, *, pending_learning=False):
+        """Ajoute un message et retourne son identifiant croissant, stable après redémarrage."""
+        with self._lock:
+            self._last_id += 1
+            row = {"role": role, "content": content, "timestamp": datetime.now().isoformat(), "message_id": self._last_id}
+            if pending_learning:
+                row["pending_learning"] = True
+            self.history = [*self.history, row][-MAX_HISTORY:]
+            self._save_history()
+            return self._last_id
+
+    def _save_history(self):
+        try:
+            self._save_file(self._history_path, self.history)
+        except OSError as exc:
+            print(f"[Mémoire] Sauvegarde de l’historique impossible ({exc}).")
+
+    def next_pending(self, *, exclude=()):
+        with self._lock:
+            return next((
+                dict(row) for row in self.history
+                if row.get("pending_learning") and row["message_id"] not in exclude
+            ), None)
+
+    def finish_pending(self, message_id):
+        with self._lock:
+            for row in self.history:
+                if row["message_id"] == message_id and row.pop("pending_learning", None):
+                    self._save_history()
+                    return
+
+    def apply_changes(self, changes: list[MemoryChange], message_id: int, *, explicit: bool):
+        """Valide l’ordre des modifications et confirme uniquement les écritures terminées."""
+        applied = []
+        failed = False
+        with self._lock:
+            for category, path in self._profile_paths.items():
+                scoped = [change for change in changes if change.category == category]
+                if not scoped:
+                    continue
+                data = dict(self._data_for(category))
+                metadata = dict(self._metadata[category])
+                committed = []
+                for change in scoped:
+                    key = canonical_key(category, change.key, change.value or "")
+                    if not key or (change.value is not None and not change.value.strip()):
+                        continue
+                    aliases = self._aliases(category, data, key)
+                    if category == FACTS and len(aliases) > 1:
+                        # Des projets différents peuvent avoir reçu la même clé générique autrefois.
+                        target_key = change.key if change.key in aliases else key
+                        target = data.get(target_key)
+                        same_fact = [alias for alias in aliases if self._value(data[alias]) == self._value(target)]
+                        if len(same_fact) != len(aliases):
+                            key, aliases = target_key, same_fact
+                    if category == FACTS and change.key != key and change.key in metadata:
+                        key = change.key
+                        aliases = [key] if key in data else []
+                    previous = metadata.get(key, {})
+                    revision = previous.get("message_id")
+                    if isinstance(revision, int) and revision >= message_id:
+                        continue
+                    if previous.get("blocked") and not explicit:
+                        continue
+
+                    previous_value = data.get(key, data.get(aliases[0]) if aliases else None)
+                    for alias in aliases:
+                        data.pop(alias)
+                    record = {**previous, "message_id": message_id, "explicit": explicit}
+                    if change.value is None:
+                        record.update(blocked=True, hidden_through=message_id)
+                        record.pop("search_terms", None)
+                        record.pop("evidence", None)
+                        if isinstance(revision, int) and not previous.get("blocked"):
+                            record["hidden_source"] = revision
+                    else:
+                        record["blocked"] = False
+                        record["search_terms"] = change.search_terms
+                        if change.evidence:
+                            record["evidence"] = change.evidence
+                        else:
+                            record.pop("evidence", None)
+                        data[key] = self._fact_value(previous_value, change.value) if category == FACTS else change.value
+                    metadata[key] = record
+                    committed.append(MemoryChange(category, key, change.value, change.search_terms, change.evidence))
+
+                if committed:
+                    try:
+                        self._save_file(path, {**data, _METADATA_KEY: metadata})
+                    except OSError as exc:
+                        print(f"[Mémoire] Sauvegarde de {path.name} impossible ({exc}).")
+                        failed = True
+                    else:
+                        self._set_category(category, data)
+                        self._metadata[category] = metadata
+                        applied.extend(committed)
+            self._last_id = max(self._last_id, message_id)
+            if any(change.value is None for change in applied):
+                self._generation += 1
+        return applied, failed
+
+    @staticmethod
+    def _aliases(category, data, canonical):
+        return [
+            key for key, value in data.items()
+            if canonical_key(category, key, value if isinstance(value, str) else "") == canonical
+        ]
+
+    @staticmethod
+    def _value(record):
+        return record.get("value") if isinstance(record, dict) else record
+
+    @staticmethod
+    def _fact_value(previous, value):
+        now = datetime.now().isoformat()
+        if isinstance(previous, dict) and previous.get("value") == value:
+            count = previous.get("count")
+            return {**previous, "count": count + 1 if isinstance(count, int) else 1, "last_seen": now}
+        return {"value": value, "count": 1, "first_seen": now, "last_seen": now}
 
     def process_extracted_fact(self, fact_dict):
-        """Re\u00e7oit un dictionnaire (categorie, cle, valeur) et l'aiguille vers le bon stockage."""
-        if not fact_dict or not isinstance(fact_dict, dict):
+        """Accepte aussi le format simple des anciens outils du projet."""
+        if not isinstance(fact_dict, dict):
             return
-        
-        cat = fact_dict.get("categorie")
-        cle = fact_dict.get("cle")
-        val = fact_dict.get("valeur")
-        
-        if not cat or not cle or not val:
-            return
+        category, key, value = (fact_dict.get(field) for field in ("categorie", "cle", "valeur"))
+        if category in _FILES and isinstance(key, str) and isinstance(value, str):
+            with self._lock:
+                self.apply_changes([MemoryChange(category, key, value)], self._last_id + 1, explicit=True)
 
-        if cat == "user_profile":
-            self.update_user_profile(cle, val)
-        elif cat == "assistant_profile":
-            self.update_assistant_profile(cle, val)
-        elif cat == "long_term_facts":
-            self.add_fact(cle, val)
+    def update_user_profile(self, key, value):
+        self.process_extracted_fact({"categorie": USER, "cle": key, "valeur": value})
+
+    def update_assistant_profile(self, key, value):
+        self.process_extracted_fact({"categorie": ASSISTANT, "cle": key, "valeur": value})
+
+    def add_fact(self, key, value):
+        self.process_extracted_fact({"categorie": FACTS, "cle": key, "valeur": value})
 
     def get_context(self, context_size=None):
-        """Retourne les derniers messages pour Ollama."""
+        """Retourne la fenêtre de messages en masquant les anciens détails oubliés au modèle."""
         if context_size is None:
             context_size = CONTEXT_WINDOW
-        return self.history[-context_size:]
+        with self._lock:
+            recent = self.history[-context_size:]
+            if not recent:
+                return []
+            first_id = recent[0]["message_id"]
+            return [dict(row) for row in self._visible_history() if row["message_id"] >= first_id]
 
-    def get_user_info_summary(self):
-        """Crée un résumé naturel des connaissances sur l'utilisateur."""
-        if not self.user_profile and not self.facts:
-            return ""
-        
-        summary = "\n--- CE QUE TU SAIS SUR L'HUMAIN (Louis) ---\n"
-        
-        # Profil de base
-        for k, v in self.user_profile.items():
-            summary += f"- Son {k} est {v}\n"
-        
-        # Faits extraits
-        if self.facts:
-            summary += "\nFaits marquants et préférences :\n"
-            for k, v in self.facts.items():
-                # On ne montre que les faits confirmés (count > 1) ou importants
-                if v["count"] > 1:
-                    summary += f"- {v['value']}\n"
-        
-        summary += "--- FIN DES CONNAISSANCES ---\n"
-        return summary
+    def _visible_history(self):
+        hidden_sources = {record.get("hidden_source") for scope in self._metadata.values() for record in scope.values()}
+        user_message_hidden = False
+        for row in self.history:
+            role, text, message_id = row["role"], row.get("content"), row["message_id"]
+            visible = message_id not in hidden_sources and (
+                not isinstance(text, str) or self._visible_text(text, role, message_id)
+            )
+            if role == "user":
+                user_message_hidden = not visible
+            if visible and not (role == "assistant" and user_message_hidden):
+                yield row
 
-    def get_assistant_info_summary(self):
-        """Cr\u00e9e un r\u00e9sum\u00e9 naturel de ta propre identit\u00e9."""
-        if not self.assistant_profile:
-            return ""
-        
-        summary = "\n--- TON IDENTIT\u00c9 ET TES TRAITS ---\n"
-        for k, v in self.assistant_profile.items():
-            summary += f"- Ton/Ta {k} : {v}\n"
-        summary += "--- FIN DE TON IDENTIT\u00c9 ---\n"
-        return summary
+    def _visible_text(self, text, role, message_id):
+        for category, metadata in self._metadata.items():
+            for key, record in metadata.items():
+                boundary = record.get("hidden_through")
+                if not isinstance(boundary, int) or message_id > boundary:
+                    continue
+                topics = profile_topics(text)
+                if key not in topics and not set(normalize(key).split()) <= set(normalize(text).split()):
+                    continue
+                assistant_name = self.assistant_profile.get("nom", "Anna")
+                owners = owner_hints(text, topics, str(assistant_name))
+                if role == "assistant":
+                    # Dans la bouche d’Anna, « mes » désigne Anna et « tes » désigne l’humain.
+                    owners = {ASSISTANT if item == USER else USER for item in owners}
+                if category == FACTS or not owners or category in owners:
+                    return False
+        return True
+
+    def _summary_cursor(self):
+        through = self._summary.get("through")
+        return through if isinstance(through, int) else 0
+
+    def compressed_context(self):
+        with self._lock:
+            text = self._summary.get("text", "")
+            if not isinstance(text, str):
+                return ""
+            return "\n".join(
+                line for line in text.splitlines() if self._visible_text(line, None, self._summary_cursor())
+            ).strip()
+
+    def summary_batch(self, context_size):
+        """Sélectionne les messages anciens après le dernier identifiant résumé."""
+        with self._lock:
+            older = [row for row in self.history[:-context_size] if row["message_id"] > self._summary_cursor()][:20]
+            if len(older) < 5:
+                return None
+            visible = {row["message_id"] for row in self._visible_history()}
+            messages = [
+                {"role": row["role"], "content": row["content"][:450]} for row in older
+                if row["role"] in ("user", "assistant") and isinstance(row.get("content"), str)
+                and row["message_id"] in visible
+            ]
+            return SummaryBatch(self.compressed_context(), messages, older[-1]["message_id"], self._generation)
+
+    def save_summary(self, batch, summary):
+        with self._lock:
+            if batch.generation != self._generation or batch.through <= self._summary_cursor():
+                return
+            state = {"text": summary, "through": batch.through}
+            self._save_file(self._summary_path, state)
+            self._summary = state
 
     def clear(self):
-        """Efface tout l'historique court terme mais garde les profils et faits."""
-        self.history = []
-        if os.path.exists(HISTORY_FILE):
-            os.remove(HISTORY_FILE)
-        print("Historique court terme effacé.")
+        """Efface l’historique et son résumé. Les profils et faits durables sont indépendants."""
+        with self._lock:
+            self._generation += 1
+            self.history = []
+            self._history_path.unlink(missing_ok=True)
+            self._unreadable.discard(self._history_path)
+            for path in (self._legacy_summary_path, self._summary_path):
+                path.unlink(missing_ok=True)
+                self._unreadable.discard(path)
+            self._summary = {}
