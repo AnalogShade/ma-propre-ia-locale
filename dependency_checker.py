@@ -27,7 +27,8 @@ OPTIONAL_DEPS = {
     "numpy": "numpy",
     "scipy": "scipy",
     "faster-whisper": "faster_whisper",
-    "piper-tts": "piper"
+    "piper-tts": "piper",
+    "pywebrtc-audio": "pywebrtc_audio",
 }
 
 def is_module_installed(module_name):
@@ -196,7 +197,7 @@ def run_console_checker():
             return False
             
     if res["missing_optional"]:
-        safe_print_console("\n⚠ DÉPENDANCES PYTHON OPTIONNELLES MANQUANTES (Audio Off) :")
+        safe_print_console("\n⚠ DÉPENDANCES PYTHON OPTIONNELLES MANQUANTES (Audio) :")
         for pkg in res["missing_optional"]:
             safe_print_console(f"  - {pkg}")
         print("\nVoulez-vous installer ces dépendances optionnelles ? (o/n) : ", end="")
@@ -375,7 +376,7 @@ if HAS_TKINTER:
                 row += 1
                 
             # Dépendances Python Optionnelles
-            lbl_cat2 = tk.Label(self.list_frame, text="Bibliothèques Python Optionnelles (Audio STT/TTS) :", font=("Arial", 10, "bold"), bg="#1e1e1e", fg="#bb86fc")
+            lbl_cat2 = tk.Label(self.list_frame, text="Bibliothèques Python Optionnelles (Audio) :", font=("Arial", 10, "bold"), bg="#1e1e1e", fg="#bb86fc")
             lbl_cat2.grid(row=row, column=0, columnspan=2, sticky="w", pady=(12, 5))
             row += 1
             

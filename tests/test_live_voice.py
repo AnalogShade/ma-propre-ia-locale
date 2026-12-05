@@ -1,0 +1,306 @@
+import asyncio
+import queue
+import threading
+from collections import deque
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+duplex_audio = pytest.importorskip("duplex_audio")
+from live_voice import LiveVoiceSession
+from stt_manager import STTManager
+from tts_manager import TTSManager
+
+
+class _InMemoryHistory:
+    assistant_profile = {"nom": "Anna"}
+
+    def __init__(self):
+        self.history = []
+
+    def add_message(self, role, content):
+        self.history.append({"role": role, "content": content})
+
+    def get_context(self, size):
+        return self.history[-size:]
+
+
+class _ScriptedOllama:
+    model = "llama3"
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.contexts = []
+
+    async def warm_voice_model(self, model_name):
+        pass
+
+    def stream_voice_response(self, context, assistant_name, model_name):
+        self.contexts.append(context)
+        return self.reply(len(self.contexts))
+
+
+@pytest.fixture
+def duplex(monkeypatch, tmp_path):
+    frame_size = duplex_audio.FRAME_SAMPLES
+    quiet = bytes(frame_size * 2)
+    voiced = np.full(frame_size, 3000, dtype=np.int16).tobytes()
+    frames = queue.SimpleQueue()
+    transcripts = queue.SimpleQueue()
+    heard = queue.SimpleQueue()
+    streams = []
+
+    class PassThrough:
+        speech_probability = 1.0
+
+        def __init__(self, **kwargs):
+            pass
+
+        def process(self, near, far):
+            return near
+
+    class Stream:
+        latency = (0.01, 0.02)
+
+        def __init__(self, callback, **kwargs):
+            self.callback = callback
+            self.closed = threading.Event()
+            streams.append(self)
+
+        @property
+        def active(self):
+            return not self.closed.is_set()
+
+        def start(self):
+            self.worker = threading.Thread(target=self._transfer, daemon=True)
+            self.worker.start()
+
+        def _transfer(self):
+            while self.active:
+                try:
+                    captured = frames.get_nowait()
+                except queue.Empty:
+                    captured = quiet
+                played = bytearray(quiet)
+                self.callback(captured, played, frame_size, None, None)
+                if played != quiet:
+                    heard.put(int.from_bytes(played[:2], "little", signed=True))
+                self.closed.wait(0.002)
+
+        def close(self):
+            self.closed.set()
+            self.worker.join()
+
+    class Voice:
+        config = SimpleNamespace(sample_rate=duplex_audio.SAMPLE_RATE)
+
+        def synthesize(self, text):
+            first_reply = text.startswith("Première")
+            samples = np.full(
+                frame_size * (300 if first_reply else 12), 1000 if first_reply else 2000, dtype=np.int16,
+            )
+            yield SimpleNamespace(audio_int16_array=samples)
+
+    def record(text):
+        transcripts.put(text)
+        for _ in range(20):
+            frames.put(voiced)
+
+    def transcribe(phrase):
+        assert streams[0].active
+        assert np.count_nonzero(phrase) >= frame_size * 15
+        return transcripts.get_nowait()
+
+    monkeypatch.setattr(duplex_audio, "AudioProcessor", PassThrough)
+    monkeypatch.setattr(duplex_audio.DuplexAudio, "_device_options", staticmethod(lambda: iter(({},))))
+    monkeypatch.setattr(duplex_audio.sd, "RawStream", Stream)
+    monkeypatch.setattr(STTManager, "_load_model_in_background", lambda self: None)
+    stt = STTManager()
+    stt.is_model_ready = True
+    stt.transcribe_live = transcribe
+    monkeypatch.setattr("tts_manager.VOICES_DIR", str(tmp_path))
+    tts = TTSManager()
+    tts.voice = Voice()
+    tts.volume = 1.0
+    return SimpleNamespace(stt=stt, tts=tts, record=record, heard=heard, streams=streams)
+
+
+def _expect(session, kind, text=None):
+    while True:
+        event_kind, event_text = session.events.get(timeout=5)
+        assert event_kind != "error", event_text
+        if event_kind == kind and (text is None or event_text == text):
+            return
+
+
+def test_same_microphone_stream_during_generation_and_playback(duplex):
+    memory = _InMemoryHistory()
+    finish_generation = threading.Event()
+
+    async def reply(turn):
+        yield "Salut. "
+        while not finish_generation.is_set():
+            await asyncio.sleep(0.01)
+        yield "Comment ça va?"
+
+    engine = _ScriptedOllama(reply)
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, memory)
+    session.start()
+    try:
+        _expect(session, "state", "listening")
+        duplex.record("Allô Anna")
+        _expect(session, "state", "speaking")
+        assert duplex.heard.get(timeout=5) == 2000
+        assert duplex.streams[0].active
+        finish_generation.set()
+        _expect(session, "assistant", "Salut. Comment ça va?")
+        _expect(session, "state", "listening")
+        assert len(duplex.streams) == 1
+        assert duplex.streams[0].active
+        assert engine.contexts[0][-1] == {"role": "user", "content": "Allô Anna"}
+    finally:
+        session.stop()
+        _expect(session, "finished")
+    assert duplex.streams[0].closed.is_set()
+
+
+@pytest.mark.parametrize("during_playback", [False, True])
+def test_voiced_interruption_cancels_reply_and_transcribes_next_turn(duplex, during_playback):
+    memory = _InMemoryHistory()
+    waiting_for_ollama = threading.Event()
+    closed_generation = threading.Event()
+
+    async def reply(turn):
+        if turn == 2:
+            yield "Je t’écoute."
+            return
+        try:
+            if during_playback:
+                yield "Première phrase. "
+            waiting_for_ollama.set()
+            await asyncio.Event().wait()
+        finally:
+            closed_generation.set()
+
+    engine = _ScriptedOllama(reply)
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, memory)
+    session.start()
+    try:
+        _expect(session, "state", "listening")
+        duplex.record("Premier tour")
+        assert waiting_for_ollama.wait(timeout=5)
+        _expect(session, "state", "speaking" if during_playback else "responding")
+        if during_playback:
+            assert duplex.heard.get(timeout=5) == 1000
+        duplex.record("Attends, autre question")
+        _expect(session, "state", "barge_in")
+        assert closed_generation.wait(timeout=5)
+        _expect(session, "assistant", "Je t’écoute.")
+        assert len(duplex.streams) == 1
+        assert duplex.streams[0].active
+        assert [message["content"] for message in memory.history] == [
+            "Premier tour", "Attends, autre question", "Je t’écoute.",
+        ]
+    finally:
+        session.stop()
+        _expect(session, "finished")
+
+
+def test_ending_session_during_model_load_never_opens_mic(duplex):
+    model_loading = threading.Event()
+    cancelled_load = threading.Event()
+
+    class Engine:
+        model = "llama3"
+
+        async def warm_voice_model(self, model_name):
+            try:
+                model_loading.set()
+                await asyncio.Event().wait()
+            finally:
+                cancelled_load.set()
+
+    session = LiveVoiceSession(duplex.stt, duplex.tts, Engine(), _InMemoryHistory())
+    session.start()
+    try:
+        assert model_loading.wait(timeout=5)
+        assert not duplex.streams
+    finally:
+        session.stop()
+        _expect(session, "finished")
+    assert cancelled_load.is_set()
+    assert not duplex.streams
+
+
+def test_cancelled_frames_are_not_played_or_used_as_echo_reference():
+    transport = duplex_audio.DuplexAudio()
+    frame_size = duplex_audio.FRAME_SAMPLES
+    cancelled = threading.Event()
+    transport.write(np.full(frame_size, 3000, dtype=np.int16), duplex_audio.SAMPLE_RATE, 1, cancelled)
+    mark = transport.mark_playback(cancelled)
+    cancelled.set()
+
+    capture = bytes(frame_size * 2)
+    output = bytearray(capture)
+    transport._callback(capture, output, frame_size, None, None)
+    assert output == capture
+    assert transport._capture.get_nowait() == (capture, capture)
+    assert not mark.is_set()
+
+
+def test_webrtc_filters_delayed_echo_without_detecting_near_speech():
+    transport = duplex_audio.DuplexAudio()
+    rate = duplex_audio.SAMPLE_RATE
+    size = duplex_audio.FRAME_SAMPLES
+    delay = int(0.06 * rate)
+    transport._processor.stream_delay_ms = 60
+
+    rng = np.random.default_rng(584)
+    time = np.arange(rate * 3) / rate
+    envelope = 0.45 + 0.40 * np.sin(2 * np.pi * 4.7 * time) ** 2
+    far = (rng.normal(0, 5700, len(time)) * envelope).astype(np.int16)
+    echo = (np.pad(far, (delay, 0))[:len(far)] * 0.65).astype(np.int16)
+    recent = deque(maxlen=14)
+    filtered = []
+    for start in range(0, len(far), size):
+        end = start + size
+        transport._capture.put_nowait((echo[start:end].tobytes(), far[start:end].tobytes()))
+        clean, voiced = transport.read()
+        recent.append(voiced)
+        assert sum(recent) < 6
+        filtered.append(clean)
+
+    after_convergence = np.concatenate(filtered)[rate:]
+    assert np.std(after_convergence) < 0.25 * np.std(echo[rate:]) / 32768
+
+
+def test_residual_echo_gate_keeps_independent_voice_during_playback():
+    transport = duplex_audio.DuplexAudio()
+    # Simuler un écho résiduel marqué en fournissant le signal brut au détecteur.
+    transport._processor = SimpleNamespace(
+        process=lambda near, far: near,
+        speech_probability=1.0,
+    )
+    rate = duplex_audio.SAMPLE_RATE
+    size = duplex_audio.FRAME_SAMPLES
+    rng = np.random.default_rng(8)
+    far = rng.normal(0, 4000, rate * 2).astype(np.int16)
+    echo = (
+        0.50 * np.pad(far, (size * 6, 0))[:len(far)]
+        + 0.10 * np.pad(far, (size * 9, 0))[:len(far)]
+    )
+    start_voice, end_voice = rate, rate + rate // 2
+    near = echo.copy()
+    near[start_voice:end_voice] += rng.normal(0, 2800, end_voice - start_voice)
+    near = near.astype(np.int16)
+
+    heard = []
+    for start in range(0, len(far), size):
+        end = start + size
+        transport._capture.put_nowait((near[start:end].tobytes(), far[start:end].tobytes()))
+        _, voiced = transport.read()
+        if voiced:
+            heard.append(start)
+    assert all(start_voice <= start < end_voice + size * 4 for start in heard)
+    assert sum(start_voice <= start < start_voice + size * 14 for start in heard) >= 6

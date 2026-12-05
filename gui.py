@@ -6,6 +6,7 @@ from PIL import Image, ImageTk
 from stt_manager import STTManager
 from tts_manager import TTSManager
 from agent_controller import AgentController
+from live_voice import LiveVoiceSession
 import debug_export_service
 from config import DEFAULT_ENABLE_COMPRESSED_CONTEXT, DEFAULT_HISTORY_CONTEXT_SIZE
 
@@ -183,6 +184,11 @@ class AnnaGUI:
         self.msg_counter = 0
         self.current_tts_tag = None
         self.generating = False
+        self.dictation_busy = False
+        self.live_stt_manager = None
+        self.live_voice_session = None
+        self.live_voice_phase = "idle"
+        self.close_after_live_voice = False
 
         # Zone Gauche : Conteneur invisible pour empiler l'avatar et les contrôles sous-jacents
         self.left_panel = tk.Frame(self.main_container, bg="#121212")
@@ -500,6 +506,20 @@ class AnnaGUI:
         # Zone de saisie (tk.Text pour permettre le multi-ligne)
         self.input_frame = tk.Frame(self.right_frame, bg="#121212")
         self.input_frame.pack(fill="x", padx=5, pady=(2, 5))
+
+        self.live_voice_controls = tk.Frame(self.right_frame, bg="#121212")
+        self.live_voice_controls.pack(fill="x", padx=5, pady=(0, 4), before=self.input_frame)
+        self.live_voice_button = tk.Button(
+            self.live_voice_controls, text="Conversation vocale", command=self.toggle_live_voice,
+            bg="#333333", fg="white", activebackground="#444444", activeforeground="white",
+            relief="flat", padx=10,
+        )
+        self.live_voice_button.pack(side="left")
+        self.live_interrupt_button = tk.Button(
+            self.live_voice_controls, text="Interrompre", command=self.interrupt_live_voice,
+            bg="#333333", fg="white", activebackground="#444444", activeforeground="white",
+            relief="flat", padx=10, state="disabled",
+        )
 
         # Boutons à droite
         self.help_button = tk.Button(self.input_frame, text=" ? ", command=self.show_help, bg="#444444", fg="white", activebackground="#666666", activeforeground="white", relief="flat", padx=10)
@@ -880,14 +900,118 @@ class AnnaGUI:
     # SECTION AUDIO : GESTION LOCALE DU MICRO (STT) ET DE LA VOIX (TTS)
     # =========================================================================
 
+    def toggle_live_voice(self):
+        """Ouvre ou ferme la conversation vocale depuis la fenêtre principale."""
+        if self.live_voice_session is not None:
+            self._stop_live_voice()
+            return
+        if self.generating or self.dictation_busy:
+            self.root.bell()
+            return
+        if not self.stt_manager:
+            self.append_chat("Système", "Installe les dépendances du micro pour utiliser la conversation vocale.")
+            return
+        if not self.tts_manager or not self.tts_manager.has_deps or not self.tts_manager.voice:
+            self.append_chat("Système", "Installe ou sélectionne une voix Piper dans « Voix » pour lancer le direct.")
+            return
+
+        if self.live_stt_manager is None or self.live_stt_manager.model_load_error:
+            self.live_stt_manager = STTManager(model_name="small")
+        self.tts_manager.stop()
+        self.current_tts_tag = None
+        self.live_voice_session = LiveVoiceSession(
+            self.live_stt_manager, self.tts_manager, self.engine, self.memory,
+        )
+        self.set_input_state(False)
+        self.mic_button.config(state="disabled")
+        self.tts_button.config(text="🔊 Voix", fg="white", state="disabled")
+        self.open_proj_btn.config(state="disabled")
+        self.close_proj_btn.config(state="disabled")
+        self.live_voice_button.config(text="Terminer le direct", bg="#03dac6", fg="#121212")
+        self.live_interrupt_button.pack(side="left", padx=(6, 0))
+        self._set_live_voice_phase("starting")
+        self.live_voice_session.start()
+        self.root.after(25, self._poll_live_voice)
+
+    def _stop_live_voice(self):
+        self.live_voice_session.stop()
+        self.live_voice_button.config(state="disabled")
+        self._set_live_voice_phase("stopping")
+
+    def interrupt_live_voice(self):
+        if self.live_voice_session is not None and self.live_voice_session.interrupt():
+            self._set_live_voice_phase("interrupting")
+
+    def _set_live_voice_phase(self, phase):
+        messages = {
+            "starting": "Préparation de Whisper pour le direct…",
+            "warming": "Chargement du modèle Ollama…",
+            "listening": "Micro ouvert · Anna t’écoute",
+            "user_speaking": "Anna t’écoute · tu as la parole",
+            "barge_in": "Anna interrompue · tu as la parole",
+            "transcribing": "Transcription · micro ouvert",
+            "responding": "Anna prépare sa réponse · micro ouvert",
+            "speaking": "Anna parle · micro ouvert",
+            "interrupting": "Réponse interrompue · micro ouvert",
+            "stopping": "Fermeture du micro…",
+        }
+        self.live_voice_phase = phase
+        can_interrupt = phase in ("responding", "speaking")
+        self.live_interrupt_button.config(state="normal" if can_interrupt else "disabled")
+        self.update_status(messages[phase])
+
+    def _poll_live_voice(self):
+        """Applique les événements audio sur le thread Tkinter."""
+        from queue import Empty
+
+        session = self.live_voice_session
+        while True:
+            try:
+                kind, text = session.events.get_nowait()
+            except Empty:
+                self.root.after(25, self._poll_live_voice)
+                return
+
+            if kind == "finished":
+                self._finish_live_voice()
+                return
+            if kind == "error":
+                self.append_chat("Système", f"Conversation vocale · {text}")
+            elif kind == "user":
+                self.append_chat("Vous", text)
+            elif kind == "assistant":
+                self.append_chat(self.memory.assistant_profile.get("nom", "Anna"), text)
+            elif kind == "state" and self.live_voice_phase != "stopping":
+                self._set_live_voice_phase(text)
+
+    def _finish_live_voice(self):
+        self.live_voice_session = None
+        self.live_voice_phase = "idle"
+        if self.close_after_live_voice:
+            self.on_close()
+            return
+        self.live_voice_button.config(text="Conversation vocale", state="normal", bg="#333333", fg="white")
+        self.live_interrupt_button.pack_forget()
+        self.tts_button.config(state="normal")
+        self.open_proj_btn.config(state="normal")
+        self.close_proj_btn.config(state="normal")
+        if self.stt_manager and self.stt_manager.is_model_ready:
+            self.mic_button.config(state="normal")
+        self.set_input_state(not self.generating)
+        self.update_status("Prêt", active=False)
+
     def _on_stt_ready(self):
-        self.root.after(0, lambda: self.mic_button.config(text="🎙️", state="normal", fg="white"))
+        def update():
+            self.mic_button.config(
+                text="🎙️", state="disabled" if self.live_voice_session else "normal", fg="white",
+            )
+        self.root.after(0, update)
 
     def _on_stt_error(self, err_msg):
         self.root.after(0, lambda: self.mic_button.config(text="\u274c", state="disabled"))
 
     def toggle_recording(self):
-        if not self.stt_manager:
+        if not self.stt_manager or self.live_voice_session is not None:
             return
         if not self.stt_manager.is_recording:
             success, msg = self.stt_manager.start_recording(
@@ -895,6 +1019,7 @@ class AnnaGUI:
                 on_all_done=self._on_all_done
             )
             if success:
+                self.dictation_busy = True
                 self.mic_button.config(text="🔴", fg="red")
             else:
                 print(f"[GUI] Erreur STT: {msg}")
@@ -917,6 +1042,7 @@ class AnnaGUI:
 
     def _on_all_done(self):
         def reset_gui():
+            self.dictation_busy = False
             self.mic_button.config(text="🎙️", fg="white", state="normal")
         self.root.after(0, reset_gui)
 
@@ -1197,6 +1323,8 @@ class AnnaGUI:
             self.volume_label.config(text=f"🔊 Volume : {volume_pct}%")
 
     def play_tts(self, message, tag_id):
+        if self.live_voice_session is not None:
+            return
         if not self.tts_manager or not self.tts_manager.has_deps or not self.tts_manager.voice:
             return
         # Si on clique sur le même message qui est déjà en cours de lecture : on arrête tout
@@ -1668,10 +1796,11 @@ Note : Shift + Entrée pour un saut de ligne."""
     def set_input_state(self, enabled=True):
         def do_update():
             try:
-                state = "normal" if enabled else "disabled"
+                can_type = enabled and self.live_voice_session is None
+                state = "normal" if can_type else "disabled"
                 self.user_input.config(state=state)
                 self.send_button.config(state=state)
-                if enabled:
+                if can_type:
                     self.send_button.config(bg="#333333", fg="white")
                 else:
                     self.send_button.config(bg="#222222", fg="#666666")
@@ -1680,7 +1809,7 @@ Note : Shift + Entrée pour un saut de ligne."""
         self.root.after(0, do_update)
 
     def send_message(self):
-        if self.generating:
+        if self.generating or self.live_voice_session is not None:
             return
 
         msg = self.user_input.get("1.0", tk.END).strip()
@@ -3348,6 +3477,10 @@ Note : Shift + Entrée pour un saut de ligne."""
 
     def on_close(self):
         """Restaure proprement les flux d'origine à la fermeture de la fenêtre."""
+        if self.live_voice_session is not None:
+            self.close_after_live_voice = True
+            self._stop_live_voice()
+            return
         try:
             debug_export_service.restore_terminal_capture()
         except Exception:

@@ -10,6 +10,67 @@ import wave
 import threading
 import os
 import queue
+from collections import deque
+from typing import Optional
+
+class _PhraseBuffer:
+    """Détecte les pauses et garde un court tampon avant la parole."""
+
+    def __init__(self, sample_rate: int, silence_threshold: float, silence_duration: float,
+                 pre_roll_duration: float, min_phrase_duration: float, live: bool = False):
+        self.threshold = silence_threshold
+        self.silence_limit = int(sample_rate * silence_duration)
+        self.min_phrase = int(sample_rate * min_phrase_duration)
+        self.min_voiced = int(sample_rate * 0.15) if live else 0
+        self.end_padding = int(sample_rate * 0.14) if live else 0
+        self.max_phrase = sample_rate * 25 if live else None
+        self.pre_roll = deque(maxlen=int(sample_rate * pre_roll_duration))
+        self.audio = []
+        self.voiced = 0
+        self.silence = 0
+
+    def push(self, block, *, voiced: Optional[bool] = None) -> Optional[list]:
+        samples = block.flatten()
+        if not len(samples):
+            return None
+
+        # Calcul de l'énergie efficace (RMS).
+        if voiced is None:
+            voiced = np.sqrt(np.mean(samples ** 2)) > self.threshold
+        if voiced:
+            if not self.audio:
+                # Préfixer le début de parole avec le pre-roll.
+                self.audio.extend(self.pre_roll)
+                self.pre_roll.clear()
+            self.audio.extend(samples)
+            self.voiced += len(samples)
+            self.silence = 0
+        elif self.audio:
+            self.audio.extend(samples)
+            self.silence += len(samples)
+        else:
+            # Accumulation du pre-roll circulaire.
+            self.pre_roll.extend(samples)
+
+        if self.silence >= self.silence_limit or (
+            self.max_phrase is not None and len(self.audio) >= self.max_phrase
+        ):
+            # Finaliser le segment à la prochaine pause ou à la durée maximale du direct.
+            return self.finish()
+        return None
+
+    def finish(self) -> Optional[list]:
+        # Retirer le silence de la fin de l'audio avant la transcription.
+        trim = max(0, self.silence - self.end_padding)
+        audio = self.audio[:-trim] if trim else self.audio
+        voiced = self.voiced
+        self.audio = []
+        self.voiced = 0
+        self.silence = 0
+        if len(audio) >= self.min_phrase and voiced >= self.min_voiced and audio:
+            return audio
+        return None
+
 
 class STTManager:
     def __init__(self, model_name="tiny", on_model_ready=None, on_model_error=None, 
@@ -40,6 +101,7 @@ class STTManager:
         self.lock = threading.Lock()
         self.active_transcriptions = 0
         self.all_done_called = False
+        self.flushing = False
         
         # Callbacks pour la GUI
         self.on_model_ready = on_model_ready
@@ -52,6 +114,7 @@ class STTManager:
 
     def _load_model_in_background(self):
         """Lance le chargement du modèle Whisper dans un thread séparé."""
+        self.model_load_error = None
         self.is_model_loading = True
         threading.Thread(target=self._load_model_thread, daemon=True).start()
 
@@ -64,15 +127,15 @@ class STTManager:
             # compute_type="int8" permet de réduire l'utilisation de la RAM
             self.model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
             
-            self.is_model_loading = False
             self.is_model_ready = True
+            self.is_model_loading = False
             
             if self.on_model_ready:
                 self.on_model_ready()
                 
         except Exception as e:
-            self.is_model_loading = False
             self.model_load_error = str(e)
+            self.is_model_loading = False
             print(f"[STT_MANAGER] Erreur chargement modèle : {e}")
             if self.on_model_error:
                 self.on_model_error(str(e))
@@ -133,17 +196,7 @@ class STTManager:
         self.active_transcriptions = 0
         
         self.audio_queue = queue.Queue()
-        self.current_phrase_audio = []
-        
-        # Calcul des tailles en échantillons
-        self.pre_roll_max_len = int(self.sample_rate * self.pre_roll_duration)
-        self.silence_limit_samples = int(self.sample_rate * self.silence_duration_limit)
-        self.min_phrase_samples = int(self.sample_rate * self.min_phrase_duration)
-        
-        # États de suivi VAD
-        self.pre_roll_buffer = []
-        self.has_speech = False
-        self.silence_samples = 0
+        self.phrase_buffer = self.create_phrase_buffer()
         
         def callback(indata, frames, time, status):
             if status:
@@ -163,7 +216,25 @@ class STTManager:
             return True, "Enregistrement démarré."
         except Exception as e:
             self.is_recording = False
+            if self.stream:
+                self.stream.close()
+                self.stream = None
             return False, f"Erreur lors de l'accès au micro : {str(e)}"
+
+    def create_phrase_buffer(self, live: bool = False) -> _PhraseBuffer:
+        # Le direct garde les syllabes proches du seuil, notamment après une interruption.
+        pre_roll = max(self.pre_roll_duration, 0.60) if live else self.pre_roll_duration
+        min_phrase = min(self.min_phrase_duration, 0.15) if live else self.min_phrase_duration
+        return _PhraseBuffer(
+            self.sample_rate, self.silence_threshold, self.silence_duration_limit,
+            pre_roll, min_phrase, live=live,
+        )
+
+    def transcribe_live(self, phrase: list) -> str:
+        """Transcrit un segment issu du micro après traitement de l'écho."""
+        if not self.is_model_ready:
+            raise RuntimeError("Le modèle de transcription n'est pas prêt.")
+        return self._transcribe_audio(np.asarray(phrase, dtype=np.float32), vad_filter=True)
 
     def _recording_worker(self):
         """Thread worker traitant le flux audio et détectant les pauses (VAD)."""
@@ -173,44 +244,9 @@ class STTManager:
             except queue.Empty:
                 continue
                 
-            samples = block.flatten()
-            if len(samples) == 0:
-                continue
-                
-            # Calcul de l'énergie efficace (RMS)
-            rms = np.sqrt(np.mean(samples**2))
-            
-            if rms > self.silence_threshold:
-                if not self.has_speech:
-                    # Début de parole : préfixer avec le pre-roll
-                    if self.pre_roll_buffer:
-                        self.current_phrase_audio.extend(self.pre_roll_buffer)
-                        self.pre_roll_buffer = []
-                    self.has_speech = True
-                
-                self.current_phrase_audio.extend(samples)
-                self.silence_samples = 0
-            else:
-                # Silence
-                if self.has_speech:
-                    self.current_phrase_audio.extend(samples)
-                    self.silence_samples += len(samples)
-                    
-                    if self.silence_samples >= self.silence_limit_samples:
-                        # Pause détectée ! Finaliser et transcrire le segment accumulé
-                        # Soustraire le silence de la fin de l'audio pour éviter d'envoyer trop de silence à Whisper
-                        audio_to_transcribe = self.current_phrase_audio[:-self.silence_samples]
-                        if len(audio_to_transcribe) >= self.min_phrase_samples:
-                            self._trigger_phrase_transcription(audio_to_transcribe)
-                        
-                        self.current_phrase_audio = []
-                        self.has_speech = False
-                        self.silence_samples = 0
-                else:
-                    # Accumulation du pre-roll circulaire
-                    self.pre_roll_buffer.extend(samples)
-                    if len(self.pre_roll_buffer) > self.pre_roll_max_len:
-                        self.pre_roll_buffer = self.pre_roll_buffer[-self.pre_roll_max_len:]
+            phrase = self.phrase_buffer.push(block)
+            if phrase is not None:
+                self._trigger_phrase_transcription(phrase)
 
     def _trigger_phrase_transcription(self, audio_samples):
         """Lance un thread pour transcrire le segment audio donné."""
@@ -227,20 +263,7 @@ class STTManager:
     def _transcribe_phrase_thread(self, audio_np):
         """Effectue la transcription asynchrone en mémoire et notifie la GUI."""
         try:
-            # Écrêter l'audio pour éviter les distorsions
-            audio_np = np.clip(audio_np, -1.0, 1.0)
-            
-            # Transcription directe via faster-whisper en passant le numpy array
-            # Si le modèle est "small", "medium" ou "large-v3", on lui donne un indice de contexte québécois / français canadien.
-            prompt = "Bonjour, c'est le Québec, au Canada." if self.model_name in ("small", "medium", "large-v3") else "Bonjour."
-            segments, info = self.model.transcribe(
-                audio_np, 
-                beam_size=5, 
-                language="fr", 
-                initial_prompt=prompt
-            )
-            text = " ".join([segment.text for segment in segments]).strip()
-            
+            text = self._transcribe_audio(audio_np)
             if text and self.on_phrase_transcribed:
                 self.on_phrase_transcribed(text)
                 
@@ -251,11 +274,22 @@ class STTManager:
                 self.active_transcriptions -= 1
             self._maybe_call_all_done()
 
+    def _transcribe_audio(self, audio_np, vad_filter: bool = False) -> str:
+        # Écrêter l'audio pour éviter les distorsions.
+        audio_np = np.clip(audio_np, -1.0, 1.0)
+        # Les modèles plus grands reçoivent un indice de français québécois.
+        prompt = "Bonjour, c'est le Québec, au Canada." if self.model_name in ("small", "medium", "large-v3") else "Bonjour."
+        segments, _ = self.model.transcribe(
+            audio_np, beam_size=5, language="fr", initial_prompt=prompt, vad_filter=vad_filter,
+        )
+        return " ".join(segment.text for segment in segments).strip()
+
     def _maybe_call_all_done(self):
         """Méthode interne thread-safe appelant le callback on_all_done."""
         call_callback = False
         with self.lock:
-            if not self.is_recording and self.active_transcriptions == 0 and not self.all_done_called:
+            if (not self.is_recording and not self.flushing
+                    and self.active_transcriptions == 0 and not self.all_done_called):
                 self.all_done_called = True
                 call_callback = True
                 
@@ -267,29 +301,21 @@ class STTManager:
         if not self.is_recording:
             return
             
-        self.is_recording = False
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
-            
-        # [Stratégie 1] Attendre la fin complète du thread worker
-        if hasattr(self, 'worker_thread'):
-            self.worker_thread.join(timeout=1.0)
-            
-        # Traiter l'audio restant après la fin du thread worker
-        if self.has_speech and self.current_phrase_audio:
-            # Retirer le silence éventuel à la fin
-            audio_to_transcribe = self.current_phrase_audio
-            if self.silence_samples > 0:
-                audio_to_transcribe = self.current_phrase_audio[:-self.silence_samples]
-                
-            if len(audio_to_transcribe) >= self.min_phrase_samples:
-                self._trigger_phrase_transcription(audio_to_transcribe)
-                
-        self.current_phrase_audio = []
-        self.pre_roll_buffer = []
-        self.has_speech = False
-        
-        # Vérifier si on peut déjà appeler on_all_done
-        self._maybe_call_all_done()
+        with self.lock:
+            self.flushing = True
+            self.is_recording = False
+        try:
+            if self.stream:
+                self.stream.close()
+                self.stream = None
+
+            # Attendre la fin du worker, puis traiter l'audio restant.
+            if hasattr(self, 'worker_thread'):
+                self.worker_thread.join(timeout=1.0)
+            phrase = self.phrase_buffer.finish()
+            if phrase is not None:
+                self._trigger_phrase_transcription(phrase)
+        finally:
+            with self.lock:
+                self.flushing = False
+            self._maybe_call_all_done()

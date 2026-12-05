@@ -53,6 +53,7 @@ Voici ce qu'Anna est capable de faire aujourd'hui :
 * **💬 Conversation naturelle et intelligente** : Dialogue fluide et contextuel avec des modèles d'IA locaux.
 * **🎙️ Reconnaissance vocale (STT - Speech-to-Text)** : Parlez à Anna avec votre micro (propulsé localement par Whisper).
 * **🗣️ Synthèse vocale (TTS - Text-to-Speech)** : Anna lit ses réponses à haute voix avec une intonation naturelle (propulsé localement par Piper TTS).
+* Le bouton **Conversation vocale** lance un échange bidirectionnel avec Whisper Small, Ollama et la voix Piper sélectionnée. Anna continue d’écouter pendant qu’elle parle. Reprenez la parole pour couper sa réponse. WebRTC filtre l’écho de sa voix localement. Le bouton **Interrompre** permet aussi de couper une réponse, et **Terminer le direct** ferme le micro.
 * **📂 Gestion et édition de fichiers** : Anna peut analyser, modifier ou créer des fichiers de code ou de texte dans son dossier de travail, sous votre validation.
 * **👁️ Support multimodal (Vision)** : Capacité d'analyser des images et d'en décrire le contenu (avec des modèles compatibles).
 * **🎨 Génération d'images** : Création d'illustrations à partir de vos descriptions textuelles (via Stable Diffusion).

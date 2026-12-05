@@ -2,6 +2,8 @@ import os
 import threading
 import urllib.request
 import re
+from contextlib import ExitStack
+from typing import Callable, Iterable, Iterator, Optional
 
 try:
     import sounddevice as sd
@@ -197,67 +199,106 @@ class TTSManager:
                     pass
                 self.stream = None
 
-    def speak(self, text, on_start=None, on_finish=None):
-        """Lit un texte à voix haute en streaming avec gestion de session."""
+    def _close_playback(self, stream, session_id: int) -> None:
+        with self.lock:
+            try:
+                if session_id == self.current_session:
+                    stream.stop()
+            finally:
+                if self.stream is stream:
+                    self.stream = None
+                stream.close()
+
+    @staticmethod
+    def _clean_for_speech(text: str) -> str:
         # Nettoyage des émojis du texte pour éviter qu'ils ne soient prononcés par le moteur de synthèse
         emoji_pattern = re.compile(r'[\U00010000-\U0010ffff]|[\u2600-\u27BF]|[\u200d\ufe0f\ufe0e]')
         cleaned_text = emoji_pattern.sub('', text)
         # Retrait des astérisques (utilisés pour le formatage markdown comme le gras ou l'italique)
-        cleaned_text = cleaned_text.replace('*', '')
-        cleaned_text = re.sub(r'\s+', ' ', cleaned_text).strip()
+        return re.sub(r'\s+', ' ', cleaned_text.replace('*', '')).strip()
 
+    def speak(self, text, on_start=None, on_finish=None):
+        """Lit un texte à voix haute en arrière-plan."""
+        cleaned_text = self._clean_for_speech(text)
         if not self.voice or not cleaned_text:
             print("[TTS_MANAGER] Pas de voix chargée ou texte vide après nettoyage.")
             if on_finish: on_finish()
             return
-            
+        self.speak_stream((cleaned_text,), on_start=on_start, on_finish=on_finish)
+
+    def synthesize_pcm(self, text: str, *, voice=None) -> Iterator[tuple["np.ndarray", int]]:
+        """Produit les blocs PCM de Piper pour le flux audio appelant."""
+        voice = self.voice if voice is None else voice
+        if not voice:
+            raise RuntimeError("Aucune voix Piper n’est chargée.")
+        cleaned_text = self._clean_for_speech(text)
+        if cleaned_text:
+            for chunk in voice.synthesize(cleaned_text):
+                yield chunk.audio_int16_array, voice.config.sample_rate
+
+    def speak_stream(
+        self, texts: Iterable[str], on_start: Optional[Callable[[], None]] = None,
+        on_finish: Optional[Callable[[], None]] = None,
+        on_error: Optional[Callable[[Exception], None]] = None,
+    ) -> threading.Thread:
+        """Lit les phrases dans le même flux audio et renvoie le thread de lecture."""
         # Arrêter toute lecture en cours et démarrer une nouvelle session
         # On utilise un lock pour s'assurer que l'incrément de session et le flag sont atomiques
         with self.lock:
+            voice = self.voice
+            if not voice:
+                raise RuntimeError("Aucune voix Piper n’est chargée.")
             self.stop()
             self.is_playing = True
             session_id = self.current_session
-        
+
         def _speak_thread():
+            stream = None
             try:
-                if on_start: on_start()
-                
-                sample_rate = self.voice.config.sample_rate
-                # Utiliser sounddevice avec un gestionnaire de contexte pour plus de sécurité
-                with sd.OutputStream(samplerate=sample_rate, channels=1, dtype='int16') as stream:
-                    self.stream = stream
-                    stream.start()
-                    
-                    # Piper génère l'audio par petits morceaux (streaming)
-                    for chunk in self.voice.synthesize(cleaned_text):
-                        # Couper prématurément si demandé ou si une nouvelle session a démarré
-                        if not self.is_playing or session_id != self.current_session:
-                            break 
-                        
-                        # Découper l'audio en petits segments (100ms) pour pouvoir l'interrompre instantanément
-                        audio_data = chunk.audio_int16_array
-                        chunk_size = int(sample_rate * 0.1)
-                        
-                        for i in range(0, len(audio_data), chunk_size):
-                            if not self.is_playing or session_id != self.current_session:
-                                break 
-                            
-                            try:
-                                segment = audio_data[i:i+chunk_size]
+                # Ouvrir un seul flux, au moment où Piper livre le premier bloc audio.
+                with ExitStack() as audio:
+                    for text in texts:
+                        if session_id != self.current_session:
+                            return
+                        # Piper génère l'audio par petits morceaux (streaming).
+                        for samples, sample_rate in self.synthesize_pcm(text, voice=voice):
+                            if stream is None:
+                                with self.lock:
+                                    if session_id != self.current_session:
+                                        return
+                                    stream = sd.OutputStream(
+                                        samplerate=sample_rate, channels=1, dtype="int16",
+                                    )
+                                    audio.callback(self._close_playback, stream, session_id)
+                                    stream.start()
+                                    self.stream = stream
+                                if on_start:
+                                    on_start()
+
+                            # Limiter les écritures à 100 ms pour faciliter l'interruption.
+                            chunk_size = int(sample_rate * 0.1)
+                            for i in range(0, len(samples), chunk_size):
+                                if session_id != self.current_session:
+                                    return
+                                segment = samples[i:i + chunk_size]
                                 if self.volume != 1.0:
                                     segment = (segment * self.volume).astype(np.int16)
                                 stream.write(segment)
-                            except Exception:
-                                # Souvent causé par un abort() volontaire
-                                break
-            except Exception as e:
-                print(f"[TTS_MANAGER] Erreur lecture TTS: {e}")
-            finally:
-                self.stream = None
-                # On ne réinitialise is_playing et on n'appelle on_finish 
-                # que si c'est toujours notre session qui est active
+            except Exception as exc:
+                # Un abort() volontaire peut interrompre une écriture en cours.
                 if session_id == self.current_session:
-                    self.is_playing = False
-                    if on_finish: on_finish()
+                    print(f"[TTS_MANAGER] Erreur lecture TTS: {exc}")
+                    if on_error:
+                        on_error(exc)
+            finally:
+                with self.lock:
+                    # Seule la session courante peut réinitialiser is_playing et notifier la fin.
+                    is_current = session_id == self.current_session
+                    if is_current:
+                        self.is_playing = False
+                if is_current and on_finish:
+                    on_finish()
 
-        threading.Thread(target=_speak_thread, daemon=True).start()
+        playback = threading.Thread(target=_speak_thread, daemon=True)
+        playback.start()
+        return playback

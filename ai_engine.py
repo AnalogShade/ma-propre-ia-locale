@@ -1,6 +1,9 @@
+import json
 import sys
 import os
 import subprocess
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 import ollama
 from config import (
     MODEL_NAME, SYSTEM_PROMPT, DEFAULT_NAME, log_diagnostic,
@@ -23,8 +26,28 @@ class AIEngine:
         self.model = MODEL_NAME
         self.system_prompt = SYSTEM_PROMPT
 
-    def _get_client(self):
-        """Retourne une instance du client Ollama configurée avec le timeout (configurable)."""
+    @staticmethod
+    def strip_thinking(text):
+        """
+        Supprime les blocs de réflexion interne (<think>...</think>) générés par certains modèles (ex: Gemma 4, DeepSeek, Qwen).
+        Garantit un texte propre pour l'affichage, la synthèse vocale (TTS) et la mémoire.
+        """
+        if not text:
+            return ""
+        import re
+        cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+        if "<think>" in cleaned:
+            # Cas d'une balise <think> non fermée ou tronquée
+            parts = cleaned.split("<think>", 1)
+            before = parts[0].strip()
+            rest = parts[1]
+            if "</think>" in rest:
+                cleaned = (before + " " + rest.split("</think>", 1)[1]).strip()
+            else:
+                cleaned = before
+        return cleaned.strip()
+
+    def _get_request_timeout(self):
         from config import OLLAMA_REQUEST_TIMEOUT_SECONDS
         active_timeout = OLLAMA_REQUEST_TIMEOUT_SECONDS
         try:
@@ -33,7 +56,89 @@ class AIEngine:
             active_timeout = settings.get_setting("ollama_request_timeout", OLLAMA_REQUEST_TIMEOUT_SECONDS)
         except Exception:
             pass
-        return ollama.Client(timeout=active_timeout)
+        return active_timeout
+
+    def _get_client(self):
+        """Retourne une instance du client Ollama configurée avec le timeout (configurable)."""
+        return ollama.Client(timeout=self._get_request_timeout())
+
+    @asynccontextmanager
+    async def _local_voice_client(self):
+        import httpx
+        from ollama_manager import OLLAMA_URL
+
+        try:
+            async with httpx.AsyncClient(
+                base_url=OLLAMA_URL, timeout=self._get_request_timeout(), trust_env=False,
+            ) as client:
+                yield client
+        except httpx.ConnectError as exc:
+            raise RuntimeError("Ollama est inaccessible. Démarre Ollama puis réessaie.") from exc
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("Ollama a mis trop de temps à répondre.") from exc
+
+    @staticmethod
+    async def _check_voice_model(client, model_name: str) -> None:
+        model_info = await client.post("/api/show", json={"model": model_name})
+        if model_info.status_code == 404:
+            raise RuntimeError(f"Le modèle {model_name} n’est pas installé dans Ollama.")
+        model_info.raise_for_status()
+        details = model_info.json()
+        if details.get("remote_model") or details.get("remote_host"):
+            raise RuntimeError("Choisis un modèle Ollama local pour la conversation vocale.")
+
+    async def warm_voice_model(self, model_name: str) -> None:
+        """Charge le modèle avant l'ouverture du micro."""
+        async with self._local_voice_client() as client:
+            await self._check_voice_model(client, model_name)
+            response = await client.post("/api/generate", json={"model": model_name, "stream": False})
+            response.raise_for_status()
+
+    async def stream_voice_response(
+        self, context: list[dict[str, str]], assistant_name: str, model_name: str,
+    ) -> AsyncIterator[str]:
+        """Diffuse une réponse courte d'un modèle local. Fermer le flux annule la requête."""
+        prompt = (
+            f"Tu es {assistant_name}, une assistante personnelle. "
+            "Tu parles en direct avec l'utilisateur. Réponds à sa dernière prise de parole "
+            "en français, naturellement, en une à trois phrases courtes adaptées à la voix. "
+            "Si l'utilisateur t'interrompt pour changer de demande, suis sa nouvelle demande."
+        )
+        messages = [{"role": "system", "content": prompt}, *context]
+        request = {
+            "model": model_name,
+            "messages": messages,
+            "stream": True,
+            "think": False,
+            "options": {"num_predict": 180},
+        }
+
+        async with self._local_voice_client() as client:
+            await self._check_voice_model(client, model_name)
+            async with client.stream("POST", "/api/chat", json=request) as response:
+                response.raise_for_status()
+                raw_text = ""
+                emitted = 0
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    part = json.loads(line)
+                    if part.get("error"):
+                        raise RuntimeError(part["error"])
+
+                    # Le raisonnement natif est dans un champ séparé. Certains modèles
+                    # plus anciens insèrent aussi des balises <think> dans le texte.
+                    raw_text += part.get("message", {}).get("content", "")
+                    answer = self.strip_thinking(raw_text)
+                    last_tag = answer.rfind("<")
+                    if last_tag >= 0 and "<think>".startswith(answer[last_tag:]):
+                        answer = answer[:last_tag]
+                    if len(answer) > emitted:
+                        yield answer[emitted:]
+                        emitted = len(answer)
+                    if part.get("done"):
+                        return
+                raise RuntimeError("La réponse vocale d’Ollama a été coupée.")
 
     def does_model_support_vision(self, model_name=None):
         """
