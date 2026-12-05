@@ -20,6 +20,20 @@ FRAME_SAMPLES = SAMPLE_RATE // 100  # 10 ms, format natif du traitement WebRTC.
 _SILENCE = bytes(FRAME_SAMPLES * 2)
 _ECHO_WINDOW_FRAMES = 4
 _ECHO_HISTORY_FRAMES = 44
+_ECHO_SIMILARITY_LIMIT = 0.86
+
+
+@dataclass(frozen=True)
+class AudioActivity:
+    rms: float
+    speech_probability: float
+    recent_playback: bool
+    echo_similarity: float
+    echo_delay_ms: Optional[float]
+
+    @property
+    def is_echo(self) -> bool:
+        return self.echo_similarity >= _ECHO_SIMILARITY_LIMIT
 
 
 @dataclass
@@ -41,6 +55,8 @@ class DuplexAudio:
         )
         self._recent_mic = deque(maxlen=_ECHO_WINDOW_FRAMES)
         self._recent_render = deque([_SILENCE] * _ECHO_HISTORY_FRAMES, maxlen=_ECHO_HISTORY_FRAMES)
+        self.last_activity = AudioActivity(0, 0, False, 0, None)
+        self.delay_hint_ms = 0
         self._stream = None
 
     @staticmethod
@@ -77,7 +93,8 @@ class DuplexAudio:
                 last_error = exc
                 continue
             self._stream = stream
-            self._processor.stream_delay_ms = max(0, min(500, round(sum(stream.latency) * 1000)))
+            self.delay_hint_ms = max(0, min(500, round(sum(stream.latency) * 1000)))
+            self._processor.stream_delay_ms = self.delay_hint_ms
             return self
         raise RuntimeError(f"L’ouverture simultanée du micro et de la sortie audio a échoué ({last_error}).")
 
@@ -132,32 +149,61 @@ class DuplexAudio:
         ).astype(np.float32) / 32768
         self._recent_mic.append(captured)
         self._recent_render.append(rendered)
-        rms = np.sqrt(np.mean(clean ** 2))
-        voiced = (
-            rms >= 0.006
-            and self._processor.speech_probability >= 0.45
-            and not self._matches_recent_output()
-        )
-        return clean, voiced
+        rms = float(np.sqrt(np.mean(clean ** 2)))
+        probability = self._processor.speech_probability
+        candidate = rms >= 0.006 and probability >= 0.45
+        recent_playback = any(frame != _SILENCE for frame in self._recent_render)
+        similarity, delay_ms = (0.0, None)
+        if candidate and recent_playback and len(self._recent_mic) == _ECHO_WINDOW_FRAMES:
+            similarity, delay_ms = self._match_recent_output()
+        self.last_activity = AudioActivity(rms, probability, recent_playback, similarity, delay_ms)
+        return clean, candidate and not self.last_activity.is_echo
 
-    def _matches_recent_output(self) -> bool:
-        """Vérifie si la parole détectée correspond à un retour retardé des haut-parleurs."""
-        if len(self._recent_mic) < _ECHO_WINDOW_FRAMES or not any(
-            frame != _SILENCE for frame in self._recent_render
-        ):
-            return False
+    def _match_recent_output(self) -> tuple[float, Optional[float]]:
+        """Estime la part du micro expliquée par la lecture et le délai du trajet principal."""
 
         # Comparer 40 ms de micro à 440 ms de lecture, à 4 kHz pour limiter le calcul.
         mic = np.frombuffer(b"".join(self._recent_mic), dtype=np.int16).reshape(-1, 4).mean(axis=1)
         speaker = np.frombuffer(b"".join(self._recent_render), dtype=np.int16).reshape(-1, 4).mean(axis=1)
         mic -= mic.mean()
         size = len(mic)
-        offsets = np.correlate(speaker, mic, mode="valid")
+        mic_energy = np.dot(mic, mic)
+        if mic_energy < 1.0:
+            return 0.0, None
         energy = np.concatenate(([0.0], np.cumsum(speaker ** 2)))
         total = np.concatenate(([0.0], np.cumsum(speaker)))
-        speaker_energy = energy[size:] - energy[:-size] - (total[size:] - total[:-size]) ** 2 / size
-        scale = np.maximum(speaker_energy * np.dot(mic, mic), 1.0)
-        return bool(np.any(offsets ** 2 >= 0.88 ** 2 * scale))
+        speaker_energy = np.maximum(
+            energy[size:] - energy[:-size] - (total[size:] - total[:-size]) ** 2 / size, 1.0,
+        )
+        offsets = np.correlate(speaker, mic, mode="valid") ** 2 / speaker_energy
+        first = int(np.argmax(offsets))
+        score = math.sqrt(min(1.0, offsets[first] / mic_energy))
+        if score < 0.40:
+            return score, None
+        delay_ms = (len(speaker) - first - size) / 4
+        if score >= _ECHO_SIMILARITY_LIMIT:
+            return score, delay_ms
+
+        # Plusieurs réflexions faibles peuvent former un écho marqué ensemble.
+        residual = mic
+        paths = []
+        used = np.zeros(len(offsets), dtype=bool)
+        for _ in range(3):
+            offsets = np.correlate(speaker, residual, mode="valid") ** 2 / speaker_energy
+            offsets[used] = 0
+            index = int(np.argmax(offsets))
+            if offsets[index] < 0.035 * mic_energy:
+                break
+            used[max(0, index - 12):index + 13] = True  # Écarter le même trajet à ±3 ms.
+            path = speaker[index:index + size]
+            paths.append(path - path.mean())
+            reference = np.column_stack(paths)
+            gains = np.linalg.lstsq(reference, mic, rcond=None)[0]
+            residual = mic - reference @ gains
+            score = math.sqrt(max(0.0, 1.0 - np.dot(residual, residual) / mic_energy))
+            if score >= _ECHO_SIMILARITY_LIMIT:
+                break
+        return score, delay_ms if score >= _ECHO_SIMILARITY_LIMIT else None
 
     def write(self, samples: np.ndarray, sample_rate: int, volume: float, cancelled: threading.Event) -> bool:
         """Alimente la sortie avec une file courte pour pouvoir interrompre la lecture."""

@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 
 duplex_audio = pytest.importorskip("duplex_audio")
+import live_voice
 from live_voice import LiveVoiceSession
-from stt_manager import STTManager
+from stt_manager import LiveTranscription, STTManager, SpeechConfirmation
 from tts_manager import TTSManager
 
 
@@ -50,6 +51,10 @@ def duplex(monkeypatch, tmp_path):
     transcripts = queue.SimpleQueue()
     heard = queue.SimpleQueue()
     streams = []
+    allow_confirmation = threading.Event()
+    allow_confirmation.set()
+    candidate_rejected = threading.Event()
+    diagnostics = []
 
     class PassThrough:
         speech_probability = 1.0
@@ -102,20 +107,37 @@ def duplex(monkeypatch, tmp_path):
             )
             yield SimpleNamespace(audio_int16_array=samples)
 
-    def record(text):
-        transcripts.put(text)
+    def make_noise():
         for _ in range(20):
             frames.put(voiced)
+
+    def record(text):
+        transcripts.put(text)
+        make_noise()
 
     def transcribe(phrase):
         assert streams[0].active
         assert np.count_nonzero(phrase) >= frame_size * 15
-        return transcripts.get_nowait()
+        return LiveTranscription(transcripts.get_nowait(), segments=1, rejected=0)
+
+    class Confirmation:
+        def __init__(self, sample_rate):
+            pass
+
+        def observe(self, samples, candidate):
+            return allow_confirmation.is_set() if candidate else None
+
+    def diagnose(message):
+        diagnostics.append(message)
+        if "event=candidate_rejected" in message:
+            candidate_rejected.set()
 
     monkeypatch.setattr(duplex_audio, "AudioProcessor", PassThrough)
     monkeypatch.setattr(duplex_audio.DuplexAudio, "_device_options", staticmethod(lambda: iter(({},))))
     monkeypatch.setattr(duplex_audio.sd, "RawStream", Stream)
     monkeypatch.setattr(STTManager, "_load_model_in_background", lambda self: None)
+    monkeypatch.setattr(live_voice, "SpeechConfirmation", Confirmation)
+    monkeypatch.setattr(live_voice, "log_diagnostic", diagnose)
     stt = STTManager()
     stt.is_model_ready = True
     stt.transcribe_live = transcribe
@@ -123,7 +145,11 @@ def duplex(monkeypatch, tmp_path):
     tts = TTSManager()
     tts.voice = Voice()
     tts.volume = 1.0
-    return SimpleNamespace(stt=stt, tts=tts, record=record, heard=heard, streams=streams)
+    return SimpleNamespace(
+        stt=stt, tts=tts, record=record, heard=heard, streams=streams,
+        make_noise=make_noise, allow_confirmation=allow_confirmation,
+        candidate_rejected=candidate_rejected, diagnostics=diagnostics,
+    )
 
 
 def _expect(session, kind, text=None):
@@ -202,6 +228,38 @@ def test_voiced_interruption_cancels_reply_and_transcribes_next_turn(duplex, dur
         assert [message["content"] for message in memory.history] == [
             "Premier tour", "Attends, autre question", "Je t’écoute.",
         ]
+        phase = "speaking" if during_playback else "responding"
+        assert any("event=interruption" in line and f"phase={phase}" in line
+                   for line in duplex.diagnostics)
+    finally:
+        session.stop()
+        _expect(session, "finished")
+
+
+def test_unconfirmed_noise_does_not_interrupt_or_reach_whisper(duplex):
+    memory = _InMemoryHistory()
+    closed_generation = threading.Event()
+
+    async def reply(turn):
+        try:
+            await asyncio.Event().wait()
+            yield ""
+        finally:
+            closed_generation.set()
+
+    engine = _ScriptedOllama(reply)
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, memory)
+    session.start()
+    try:
+        _expect(session, "state", "listening")
+        duplex.record("La demande de test")
+        _expect(session, "state", "responding")
+        duplex.allow_confirmation.clear()
+        duplex.make_noise()
+        assert duplex.candidate_rejected.wait(timeout=5)
+        assert not closed_generation.is_set()
+        assert [m["content"] for m in memory.history] == ["La demande de test"]
+        assert all("La demande de test" not in line for line in duplex.diagnostics)
     finally:
         session.stop()
         _expect(session, "finished")
@@ -288,7 +346,8 @@ def test_residual_echo_gate_keeps_independent_voice_during_playback():
     far = rng.normal(0, 4000, rate * 2).astype(np.int16)
     echo = (
         0.50 * np.pad(far, (size * 6, 0))[:len(far)]
-        + 0.10 * np.pad(far, (size * 9, 0))[:len(far)]
+        + 0.45 * np.pad(far, (size * 13, 0))[:len(far)]
+        - 0.25 * np.pad(far, (size * 21, 0))[:len(far)]
     )
     start_voice, end_voice = rate, rate + rate // 2
     near = echo.copy()
@@ -304,3 +363,35 @@ def test_residual_echo_gate_keeps_independent_voice_during_playback():
             heard.append(start)
     assert all(start_voice <= start < end_voice + size * 4 for start in heard)
     assert sum(start_voice <= start < start_voice + size * 14 for start in heard) >= 6
+
+
+def test_live_transcription_filters_uncertain_segments_without_using_dictation_prompt():
+    seen = []
+
+    def transcribe(audio, **options):
+        seen.append(options)
+        return iter([
+            SimpleNamespace(text=" Fantôme.", no_speech_prob=0.59, avg_logprob=-0.99),
+            SimpleNamespace(text=" Non.", no_speech_prob=0.61, avg_logprob=-0.30),
+        ]), None
+
+    manager = STTManager.__new__(STTManager)
+    manager.is_model_ready = True
+    manager.model_name = "small"
+    manager.model = SimpleNamespace(transcribe=transcribe)
+    assert manager.transcribe_live([0.0] * 320) == LiveTranscription("Non.", 2, 1, 0.61, -0.99)
+    assert seen[-1]["initial_prompt"] is None
+    assert not seen[-1]["condition_on_previous_text"]
+    manager._transcribe_audio(np.zeros(320, dtype=np.float32))
+    assert seen[-1]["initial_prompt"] == "Bonjour, c'est le Québec, au Canada."
+
+
+def test_silero_rejects_brief_broadband_noise():
+    confirmation = SpeechConfirmation(duplex_audio.SAMPLE_RATE)
+    frame_size = duplex_audio.FRAME_SAMPLES
+    rng = np.random.default_rng(12)
+    signal = np.zeros(frame_size * 60, dtype=np.float32)
+    signal[frame_size * 27:frame_size * 33] = rng.normal(0, 0.1, frame_size * 6)
+    decisions = [confirmation.observe(frame, True) for frame in signal.reshape(-1, frame_size)]
+    assert False in decisions
+    assert True not in decisions

@@ -5,11 +5,15 @@ import threading
 from collections import deque
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Callable, Coroutine, Iterator, Optional
+from uuid import uuid4
 
 from ai_engine import AIEngine
+from config import log_diagnostic
 from memory_manager import MemoryManager
-from stt_manager import STTManager
+from stt_manager import STTManager, SpeechConfirmation
 from tts_manager import TTSManager
 
 if TYPE_CHECKING:
@@ -25,6 +29,7 @@ class _VoiceReply:
     cancelled: threading.Event = field(default_factory=threading.Event)
     playback_marks: list[tuple[str, threading.Event]] = field(default_factory=list)
     playback_error: Optional[Exception] = None
+    playback_started: bool = False
 
     def feed(self, text: str) -> str:
         """Envoie les phrases complètes à Piper et conserve la fin incomplète."""
@@ -57,6 +62,7 @@ class LiveVoiceSession:
         self._reply_lock = threading.Lock()
         self._reply: Optional[_VoiceReply] = None
         self._turn_id = 0
+        self._diagnostic_id = uuid4().hex[:8]
         self._utterances: queue.SimpleQueue[Optional[tuple[int, list]]] = queue.SimpleQueue()
 
     def start(self) -> None:
@@ -65,12 +71,40 @@ class LiveVoiceSession:
     def stop(self) -> None:
         """Ferme la session et abandonne toute phrase en cours."""
         self._stopped.set()
-        self.interrupt()
+        with self._reply_lock:
+            self._cancel_reply()
 
     def interrupt(self) -> bool:
         """Coupe la réponse en cours tout en conservant la capture du micro."""
         with self._reply_lock:
-            return self._cancel_reply()
+            phase = self._reply_phase()
+            turn_id = self._turn_id
+            interrupted = self._cancel_reply()
+        if interrupted:
+            self._diagnose("interruption", turn=turn_id, source="button", phase=phase)
+        return interrupted
+
+    def _reply_phase(self) -> str:
+        reply = self._reply
+        if reply is None or reply.cancelled.is_set():
+            return "listening"
+        return "speaking" if reply.playback_started else "responding"
+
+    def _diagnose(self, event: str, **details) -> None:
+        """Note les décisions du direct sous forme de mesures, sans audio ni texte dicté."""
+        timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        fields = " ".join(f"{key}={value}" for key, value in details.items())
+        log_diagnostic(f"[DIRECT AUDIO] {timestamp} session={self._diagnostic_id} event={event} {fields}".rstrip())
+
+    def _diagnose_activity(self, event: str, audio: "DuplexAudio", phase: str, votes: int, **details) -> None:
+        activity = audio.last_activity
+        self._diagnose(
+            event, phase=phase, rms=round(activity.rms, 4),
+            webrtc=round(activity.speech_probability, 3), votes=votes,
+            playback=activity.recent_playback,
+            echo=round(activity.echo_similarity, 3), echo_delay_ms=activity.echo_delay_ms,
+            **details,
+        )
 
     def _cancel_reply(self) -> bool:
         reply = self._reply
@@ -105,11 +139,15 @@ class LiveVoiceSession:
                 detail = self._stt.model_load_error or "modèle de transcription introuvable"
                 raise RuntimeError(f"Whisper n’a pas pu démarrer ({detail}).")
 
+            confirmation = SpeechConfirmation(self._stt.sample_rate)
+            if self._stopped.is_set():
+                return
             with DuplexAudio() as audio:
+                self._diagnose("opened", echo_delay_hint_ms=audio.delay_hint_ms)
                 worker = threading.Thread(target=self._process_utterances, args=(audio,), daemon=True)
                 worker.start()
                 self.events.put(("state", "listening"))
-                self._capture(audio)
+                self._capture(audio, confirmation)
         except Exception as exc:
             if not self._stopped.is_set():
                 self.events.put(("error", str(exc)))
@@ -118,12 +156,14 @@ class LiveVoiceSession:
             if worker is not None:
                 self._utterances.put(None)
                 worker.join()
+                self._diagnose("closed")
             self.events.put(("finished", ""))
 
-    def _capture(self, audio: "DuplexAudio") -> None:
+    def _capture(self, audio: "DuplexAudio", confirmation: SpeechConfirmation) -> None:
         phrase_buffer = self._stt.create_phrase_buffer(live=True)
         recent_voice = deque(maxlen=14)
         active_turn = None
+        rejection_logged_at = {}
 
         while not self._stopped.is_set():
             block = audio.read()
@@ -134,18 +174,41 @@ class LiveVoiceSession:
             phrase = phrase_buffer.push(samples, voiced=voiced)
 
             # Confirmer au moins 60 ms de voix dans les 140 dernières ms.
-            if active_turn is None and voiced and sum(recent_voice) >= 6:
+            votes = sum(recent_voice)
+            candidate = active_turn is None and voiced and votes >= 6
+            decision = confirmation.observe(samples, candidate)
+            if self._stopped.is_set():
+                return
+            if decision:
                 with self._reply_lock:
+                    previous_phase = self._reply_phase()
                     self._turn_id += 1
                     active_turn = self._turn_id
-                    phase = "barge_in" if self._cancel_reply() else "user_speaking"
-                    self.events.put(("state", phase))
+                    interrupted = self._cancel_reply()
+                    self.events.put(("state", "barge_in" if interrupted else "user_speaking"))
+                self._diagnose_activity(
+                    "interruption" if interrupted else "speech_started",
+                    audio, previous_phase, votes, turn=active_turn, source="voice", silero="confirmed",
+                )
+            elif active_turn is None:
+                reason = None
+                if audio.last_activity.is_echo:
+                    reason = "echo"
+                elif decision is False:
+                    reason = "silero"
+                now = monotonic()
+                if reason and now >= rejection_logged_at.get(reason, float("-inf")) + 2:
+                    with self._reply_lock:
+                        phase = self._reply_phase()
+                    self._diagnose_activity("candidate_rejected", audio, phase, votes, reason=reason)
+                    rejection_logged_at[reason] = now
 
             if active_turn is not None and not phrase_buffer.audio:
                 if phrase is not None:
                     self._publish_state(active_turn, "transcribing")
                     self._utterances.put((active_turn, phrase))
                 else:
+                    self._diagnose("utterance_too_short", turn=active_turn)
                     self._publish_state(active_turn, "listening")
                 active_turn = None
                 recent_voice.clear()
@@ -162,12 +225,18 @@ class LiveVoiceSession:
                 if item is None or self._stopped.is_set():
                     return
                 turn_id, phrase = item
-                transcript = self._stt.transcribe_live(phrase)
+                result = self._stt.transcribe_live(phrase)
+                self._diagnose(
+                    "transcription", turn=turn_id, accepted=bool(result.text),
+                    length_ms=round(1000 * len(phrase) / self._stt.sample_rate),
+                    segments=result.segments, rejected=result.rejected,
+                    max_no_speech=result.max_no_speech, min_log_probability=result.min_log_probability,
+                )
                 if self._stopped.is_set():
                     return
-                if transcript:
-                    self._memory.add_message("user", transcript)
-                    self.events.put(("user", transcript))
+                if result.text:
+                    self._memory.add_message("user", result.text)
+                    self.events.put(("user", result.text))
                     self._respond(turn_id, audio)
                 self._publish_state(turn_id, "listening")
         except Exception as exc:
@@ -221,6 +290,7 @@ class LiveVoiceSession:
                     if not announced:
                         with self._reply_lock:
                             if not reply.cancelled.is_set():
+                                reply.playback_started = True
                                 self.events.put(("state", "speaking"))
                         announced = True
                     if not audio.write(pcm, rate, self._tts.volume, reply.cancelled):

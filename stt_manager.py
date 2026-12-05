@@ -11,7 +11,47 @@ import threading
 import os
 import queue
 from collections import deque
+from dataclasses import dataclass
 from typing import Optional
+
+
+class SpeechConfirmation:
+    """Confirme une détection acoustique avec Silero sur l'audio micro récent."""
+
+    def __init__(self, sample_rate: int):
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        self._frames = deque(maxlen=40)  # 400 ms de blocs de 10 ms.
+        self._tail_samples = int(sample_rate * 0.06)
+        self._blocks_since_check = 0
+        self._timestamps = get_speech_timestamps
+        self._options = VadOptions(
+            threshold=0.53, min_speech_duration_ms=48,
+            min_silence_duration_ms=80, speech_pad_ms=0,
+        )
+        # Charger le modèle avant d'ouvrir le flux audio.
+        self._timestamps(np.zeros(1024, dtype=np.float32), self._options)
+
+    def observe(self, samples, candidate: bool) -> Optional[bool]:
+        """Renvoie la décision après une vérification, ou None entre deux vérifications."""
+        self._frames.append(samples)
+        self._blocks_since_check += 1
+        if not candidate or self._blocks_since_check < 3:
+            return None
+        self._blocks_since_check = 0
+        recent_audio = np.concatenate(self._frames)
+        ranges = self._timestamps(recent_audio, self._options)
+        return bool(ranges and ranges[-1]["end"] >= len(recent_audio) - self._tail_samples)
+
+
+@dataclass(frozen=True)
+class LiveTranscription:
+    text: str
+    segments: int
+    rejected: int
+    max_no_speech: Optional[float] = None
+    min_log_probability: Optional[float] = None
+
 
 class _PhraseBuffer:
     """Détecte les pauses et garde un court tampon avant la parole."""
@@ -230,11 +270,30 @@ class STTManager:
             pre_roll, min_phrase, live=live,
         )
 
-    def transcribe_live(self, phrase: list) -> str:
-        """Transcrit un segment issu du micro après traitement de l'écho."""
+    def transcribe_live(self, phrase: list) -> LiveTranscription:
+        """Transcrit une phrase et filtre les segments incertains du direct."""
         if not self.is_model_ready:
             raise RuntimeError("Le modèle de transcription n'est pas prêt.")
-        return self._transcribe_audio(np.asarray(phrase, dtype=np.float32), vad_filter=True)
+        segments = list(self._transcribe_segments(
+            np.asarray(phrase, dtype=np.float32),
+            vad_filter=True, initial_prompt=None, condition_on_previous_text=False,
+        ))
+        accepted = []
+        rejected = 0
+        for segment in segments:
+            if segment.no_speech_prob >= 0.50 and segment.avg_logprob <= -0.80:
+                rejected += 1
+                continue
+            if segment.text.strip():
+                accepted.append(segment.text.strip())
+
+        return LiveTranscription(
+            text=" ".join(accepted),
+            segments=len(segments),
+            rejected=rejected,
+            max_no_speech=max((segment.no_speech_prob for segment in segments), default=None),
+            min_log_probability=min((segment.avg_logprob for segment in segments), default=None),
+        )
 
     def _recording_worker(self):
         """Thread worker traitant le flux audio et détectant les pauses (VAD)."""
@@ -275,14 +334,17 @@ class STTManager:
             self._maybe_call_all_done()
 
     def _transcribe_audio(self, audio_np, vad_filter: bool = False) -> str:
-        # Écrêter l'audio pour éviter les distorsions.
-        audio_np = np.clip(audio_np, -1.0, 1.0)
         # Les modèles plus grands reçoivent un indice de français québécois.
         prompt = "Bonjour, c'est le Québec, au Canada." if self.model_name in ("small", "medium", "large-v3") else "Bonjour."
-        segments, _ = self.model.transcribe(
-            audio_np, beam_size=5, language="fr", initial_prompt=prompt, vad_filter=vad_filter,
-        )
+        segments = self._transcribe_segments(audio_np, initial_prompt=prompt, vad_filter=vad_filter)
         return " ".join(segment.text for segment in segments).strip()
+
+    def _transcribe_segments(self, audio_np, **options):
+        # Écrêter l'audio pour éviter les distorsions.
+        segments, _ = self.model.transcribe(
+            np.clip(audio_np, -1.0, 1.0), beam_size=5, language="fr", **options,
+        )
+        return segments
 
     def _maybe_call_all_done(self):
         """Méthode interne thread-safe appelant le callback on_all_done."""
