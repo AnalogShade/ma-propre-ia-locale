@@ -1,36 +1,35 @@
 import tkinter as tk
 from tkinter import scrolledtext, messagebox, filedialog
+from queue import Empty, Queue
 import threading
 import os
 from PIL import Image, ImageTk
 from stt_manager import STTManager
 from tts_manager import TTSManager
 from agent_controller import AgentController
+from app_data import OUTPUT_IMAGES, storage
 from live_voice import LiveVoiceSession
+from model_loading import ModelLoading
+from settings_manager import ConversationPreferences
 import debug_export_service
-from config import DEFAULT_ENABLE_COMPRESSED_CONTEXT, DEFAULT_HISTORY_CONTEXT_SIZE
+from config import (
+    DEFAULT_ENABLE_COMPRESSED_CONTEXT, DEFAULT_HISTORY_CONTEXT_SIZE,
+    DEFAULT_MODEL_CONTEXT_SIZE, DEFAULT_MODEL_NAME, log_diagnostic,
+)
+from ui import neon_theme as neon
+from ui.scroll_panel import ScrollPanel
 
 
 class ConfirmVisionRiskDialog(tk.Toplevel):
     def __init__(self, parent, model_name, model_size_str, gpu_vram_str):
         super().__init__(parent)
         self.title("⚠️ Avertissement de performance")
-        self.geometry("450x250")
         self.resizable(False, False)
-        self.configure(bg="#1e1e1e")
+        self.configure(bg=neon.PANEL)
         self.result = False
         self.dont_warn_again = False
         
-        # Centrer par rapport au parent
         self.transient(parent)
-        self.grab_set()
-        
-        try:
-            x = parent.winfo_rootx() + (parent.winfo_width() // 2) - 225
-            y = parent.winfo_rooty() + (parent.winfo_height() // 2) - 125
-            self.geometry(f"+{x}+{y}")
-        except Exception:
-            pass
 
         label_text = (
             "La taille estimée du modèle est supérieure à la VRAM détectée. "
@@ -41,7 +40,7 @@ class ConfirmVisionRiskDialog(tk.Toplevel):
             f"VRAM détectée : {gpu_vram_str} Go"
         )
         
-        lbl = tk.Label(self, text=label_text, justify="left", bg="#1e1e1e", fg="#e0e0e0", wraplength=410, font=("Arial", 10))
+        lbl = tk.Label(self, text=label_text, justify="left", bg=neon.PANEL, fg=neon.TEXT, wraplength=410, font=(neon.FONT, 10))
         lbl.pack(padx=20, pady=(20, 10), fill="both", expand=True)
         
         self.var_dont_warn = tk.BooleanVar()
@@ -49,24 +48,28 @@ class ConfirmVisionRiskDialog(tk.Toplevel):
             self, 
             text="Ne plus m'avertir pour ce modèle pendant cette session", 
             variable=self.var_dont_warn,
-            bg="#1e1e1e", 
-            fg="#e0e0e0", 
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="#e0e0e0",
-            font=("Arial", 9)
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT,
+            font=(neon.FONT, 9),
+            wraplength=410,
+            justify="left",
         )
         chk.pack(padx=20, pady=5, anchor="w")
         
-        btn_frame = tk.Frame(self, bg="#1e1e1e")
+        btn_frame = tk.Frame(self, bg=neon.PANEL)
         btn_frame.pack(padx=20, pady=(10, 20), fill="x")
         
-        btn_yes = tk.Button(btn_frame, text="Continuer", width=12, command=self.on_yes, bg="#bb86fc", fg="black", activebackground="#9a67db", relief="flat", font=("Arial", 9, "bold"))
+        btn_yes = neon.Button(btn_frame, text="Continuer", width=12, command=self.on_yes, tone="violet")
         btn_yes.pack(side="right", padx=(10, 0))
         
-        btn_no = tk.Button(btn_frame, text="Annuler", width=12, command=self.on_no, bg="#333333", fg="white", activebackground="#444444", relief="flat", font=("Arial", 9))
+        btn_no = neon.Button(btn_frame, text="Annuler", width=12, command=self.on_no, tone="red")
         btn_no.pack(side="right")
         
+        neon.place_dialog(self, parent, width=450)
+        self.grab_set()
         self.protocol("WM_DELETE_WINDOW", self.on_no)
         self.wait_window()
 
@@ -85,10 +88,17 @@ class ToolTip:
         self.widget = widget
         self.text = text
         self.tip_window = None
-        widget.bind("<Enter>", self.show_tip)
-        widget.bind("<Leave>", self.hide_tip)
+        self.pending = None
+        widget.bind("<Enter>", self.schedule_tip, add="+")
+        widget.bind("<Leave>", self.hide_tip, add="+")
+        widget.bind("<Destroy>", self.hide_tip, add="+")
+
+    def schedule_tip(self, event=None):
+        if self.pending is None:
+            self.pending = self.widget.after(420, self.show_tip)
 
     def show_tip(self, event=None):
+        self.pending = None
         if self.tip_window or not self.text:
             return
         x = self.widget.winfo_pointerx() + 10
@@ -101,18 +111,21 @@ class ToolTip:
             tw, 
             text=self.text, 
             justify=tk.LEFT,
-            background="#2e2e2e", 
-            foreground="#e0e0e0", 
-            relief=tk.SOLID, 
-            borderwidth=1,
-            highlightthickness=0,
-            font=("Arial", 9, "normal"),
-            padx=5,
-            pady=3
+            background=neon.PANEL,
+            foreground=neon.TEXT,
+            bd=0,
+            highlightbackground=neon.BORDER,
+            highlightthickness=1,
+            font=(neon.FONT, 9, "normal"),
+            padx=8,
+            pady=4,
         )
         label.pack()
 
     def hide_tip(self, event=None):
+        if self.pending is not None:
+            self.widget.after_cancel(self.pending)
+            self.pending = None
         tw = self.tip_window
         self.tip_window = None
         if tw:
@@ -120,7 +133,7 @@ class ToolTip:
 
 
 class AnnaGUI:
-    def __init__(self, engine, memory, checker_results=None):
+    def __init__(self, engine=None, memory=None, checker_results=None):
         # Démarrage de la capture des flux console (stdout/stderr)
         debug_export_service.setup_terminal_capture()
 
@@ -133,18 +146,32 @@ class AnnaGUI:
         self.router = self.ctrl.router
         self.editor = self.ctrl.editor
         self.settings = self.ctrl.settings
+        model_name = self.engine.model
+        model_name = model_name.strip() if isinstance(model_name, str) else ""
+        model_name = model_name or DEFAULT_MODEL_NAME
+        if ":" not in model_name.rsplit("/", 1)[-1]:
+            model_name += ":latest"
+        self.engine.model = self.router.model = model_name
+        self.engine.keep_alive_options["keep_alive"] = -1
+        self.router.keep_alive_options = self.engine.keep_alive_options
+        self.model_loading = ModelLoading(self.engine, self.ctrl.conversation)
+        self._installed_models = []
+        self._model_list_results = Queue()
+        self._model_list_pending = False
+        self._allow_model_fallback = True
+        self._status = ("Prêt", False)
+        self._last_model_state = self.model_loading.state
+        self._model_poll_job = None
+        self._send_when_model_ready = False
         self.ignored_models_this_session = set()
+        self.moving_data = False
         
         # Fenêtre principale
         self.root = tk.Tk()
+        self.root.withdraw()
         self.root.title("ANNA - IA Locale")
-        self.root.geometry("800x600")
-        self.root.configure(bg="#121212") # Noir profond
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-        # Layout principal (Gauche: Avatar | Droite: Chat)
-        self.main_container = tk.Frame(self.root, bg="#121212")
-        self.main_container.pack(expand=True, fill="both", padx=10, pady=10)
+        neon.install(self.root)
 
         # Initialisation STT & TTS
         disabled_features = checker_results.get("disabled_features", []) if checker_results else []
@@ -190,403 +217,36 @@ class AnnaGUI:
         self.live_voice_phase = "idle"
         self.close_after_live_voice = False
 
-        # Zone Gauche : Conteneur invisible pour empiler l'avatar et les contrôles sous-jacents
-        self.left_panel = tk.Frame(self.main_container, bg="#121212")
-        self.left_panel.pack(side="left", padx=10, pady=10, anchor="n")
+        self._build_header()
+        self.main_container = tk.Frame(self.root, bg=neon.BACKGROUND)
+        self.main_container.pack(expand=True, fill="both", padx=16, pady=(0, 14))
+        self.main_container.grid_columnconfigure(1, weight=1)
+        self.main_container.grid_rowconfigure(0, weight=1)
+        self._build_sidebar()
+        self._build_workspace()
+        self._request_model_load(self.engine.model)
+        self._start_model_discovery()
+        self._size_main_window()
 
-        # Zone Gauche : Avatar Placeholder (dans le conteneur gauche)
-        self.left_frame = tk.Frame(self.left_panel, bg="#1e1e1e", width=256, height=256, highlightbackground="#333333", highlightthickness=1)
-        self.left_frame.pack(side="top", anchor="n")
-        self.left_frame.pack_propagate(False) 
-        
-        self.avatar_label = tk.Label(self.left_frame, text="Avatar Anna\n(256x256)", bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 12))
-        self.avatar_label.place(relx=0.5, rely=0.5, anchor="center")
-
-        # Bouton TTS (Speaker) - placé en dehors et sous le cadre de l'avatar
-        self.tts_button = tk.Button(self.left_panel, text="🔊 Voix", command=self.show_voice_menu, bg="#333333", fg="white", activebackground="#444444", activeforeground="white", relief="flat")
-        self.tts_button.pack(side="top", fill="x", pady=(10, 0))
-
-        # Cadre pour le réglage de volume (placé sous l'avatar dans la zone vide)
-        self.volume_frame = tk.Frame(self.left_panel, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-        self.volume_frame.pack(side="top", fill="x", pady=(15, 0))
-
-        # Label dynamique pour afficher le niveau du volume avec son icône
-        self.volume_label = tk.Label(self.volume_frame, text="🔉 Volume : 50%", bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 10, "bold"))
-        self.volume_label.pack(anchor="w", padx=15, pady=(10, 5))
-
-        # Glissière de contrôle du volume (tk.Scale)
-        self.volume_scale = tk.Scale(
-            self.volume_frame,
-            from_=0,
-            to=100,
-            orient="horizontal",
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            troughcolor="#333333",
-            activebackground="#03dac6",
-            highlightthickness=0,
-            bd=0,
-            showvalue=False,
-            command=self.update_volume
-        )
-        self.volume_scale.pack(fill="x", padx=15, pady=(0, 10))
-        self.volume_scale.set(50)  # Correspond au volume 0.5 par défaut
-
-        # Cadre pour la sélection du modèle (placé sous la glissière de volume)
-        self.model_frame = tk.Frame(self.left_panel, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-        self.model_frame.pack(side="top", fill="x", pady=(15, 0))
-
-        self.model_label = tk.Label(self.model_frame, text="🤖 Modèle :", bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 10, "bold"))
-        self.model_label.pack(anchor="w", padx=15, pady=(10, 5))
-
-        self.model_var = tk.StringVar(self.root)
-        self.model_var.set("Détection...")
-
-        # OptionMenu initialisé avec le placeholder
-        self.model_dropdown = tk.OptionMenu(self.model_frame, self.model_var, "Détection...")
-        self.model_dropdown.config(
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat", 
-            highlightthickness=0
-        )
-        self.model_dropdown["menu"].config(
-            bg="#333333", 
-            fg="white", 
-            activebackground="#03dac6", 
-            activeforeground="black", 
-            relief="flat"
-        )
-        self.model_dropdown.pack(fill="x", padx=15, pady=(0, 10))
-
-        # Cadre pour la génération d'images (Stable Diffusion) - MVC
-        self.sd_frame = tk.Frame(self.left_panel, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-        self.sd_frame.pack(side="top", fill="x", pady=(15, 0))
-
-        # En-tête avec titre et bouton rouage Setup
-        self.sd_header = tk.Frame(self.sd_frame, bg="#1e1e1e")
-        self.sd_header.pack(fill="x", padx=15, pady=(10, 5))
-
-        self.sd_label = tk.Label(self.sd_header, text="🎨 Stable Diffusion :", bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 10, "bold"))
-        self.sd_label.pack(side="left")
-
-        self.sd_setup_button = tk.Button(
-            self.sd_header, 
-            text="⚙️", 
-            command=self.show_sd_settings_dialog, 
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat",
-            bd=0,
-            padx=5
-        )
-        self.sd_setup_button.pack(side="right")
-
-        # Menu déroulant pour le checkpoint
-        self.sd_checkpoint_var = tk.StringVar(self.root)
-        self.sd_checkpoint_var.set("Chargement...")
-
-        self.sd_checkpoint_dropdown = tk.OptionMenu(self.sd_frame, self.sd_checkpoint_var, "Chargement...")
-        self.sd_checkpoint_dropdown.config(
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat", 
-            highlightthickness=0
-        )
-        self.sd_checkpoint_dropdown["menu"].config(
-            bg="#333333", 
-            fg="white", 
-            activebackground="#bb86fc", 
-            activeforeground="black", 
-            relief="flat"
-        )
-        self.sd_checkpoint_dropdown.pack(fill="x", padx=15, pady=(0, 10))
-
-        # Bouton principal "Générer une Image"
-        self.sd_generate_button = tk.Button(
-            self.sd_frame, 
-            text="🖼️ Générer une Image", 
-            command=self.toggle_image_generation_mode, 
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat",
-            font=("Arial", 10, "bold")
-        )
-        self.sd_generate_button.pack(fill="x", padx=15, pady=(0, 15))
+        # Message de bienvenue
+        self.append_chat("Système", "Bienvenue ! Clique sur le bouton '?' ou tape /help pour l'aide.")
+        if not storage.writable:
+            self.append_chat("Système", "Ouvre les réglages ⚙ pour déplacer tes données hors du dossier du code et retrouver tes souvenirs.")
+        elif storage.cleanup_pending:
+            self.append_chat("Système", "Le nouveau dossier de données est actif. Termine le nettoyage des anciens fichiers dans les réglages ⚙.")
 
         # Lancement de la détection asynchrone des checkpoints Stable Diffusion
         threading.Thread(target=self._detect_sd_checkpoints_thread, daemon=True).start()
 
-        # Cadre pour la sélection de projet/dossier
-        self.project_frame = tk.Frame(self.left_panel, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-        self.project_frame.pack(side="top", fill="x", pady=(15, 0))
-
-        self.project_inner = tk.Frame(self.project_frame, bg="#1e1e1e")
-        self.project_inner.pack(fill="x", padx=15, pady=10)
-
-        self.project_label = tk.Label(
-            self.project_inner, 
-            text="📁 Aucun projet", 
-            bg="#1e1e1e", 
-            fg="#e0e0e0", 
-            font=("Arial", 9, "bold"),
-            anchor="w"
-        )
-        self.project_label.pack(side="left", fill="x", expand=True)
-
-        self.open_proj_btn = tk.Button(
-            self.project_inner, 
-            text="📂", 
-            command=self.gui_open_project, 
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat",
-            bd=0,
-            padx=5,
-            pady=3
-        )
-        self.open_proj_btn.pack(side="right", padx=(5, 0))
-
-        self.close_proj_btn = tk.Button(
-            self.project_inner, 
-            text="❌", 
-            command=self.gui_close_project, 
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat",
-            bd=0,
-            padx=5,
-            pady=3
-        )
-        self.close_proj_btn.pack(side="right", padx=(5, 0))
-
-        ToolTip(self.open_proj_btn, "📂 Ouvrir un projet ou un dossier")
-        ToolTip(self.close_proj_btn, "❌ Fermer le projet")
-
-        # Cadre pour les actions d'utilitaires (Copie des logs)
-        self.utils_frame = tk.Frame(self.left_panel, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-        self.utils_frame.pack(side="top", fill="x", pady=(15, 0))
-
-        self.copy_logs_button = tk.Button(
-            self.utils_frame, 
-            text="📋 Copier logs & traces", 
-            command=self.copy_logs_to_clipboard, 
-            bg="#333333", 
-            fg="white", 
-            activebackground="#bb86fc", 
-            activeforeground="black", 
-            relief="flat",
-            font=("Arial", 10, "bold")
-        )
-        self.copy_logs_button.pack(fill="x", padx=15, pady=15)
-
-        # Chargement de l'image d'avatar
-        self.load_avatar()
-
-        # Zone Droite : Conversation
-        self.right_frame = tk.Frame(self.main_container, bg="#121212")
-        self.right_frame.pack(side="right", expand=True, fill="both")
-
-        # Barre d'état en bas de la zone droite
-        self.status_frame = tk.Frame(self.right_frame, bg="#121212")
-        self.status_frame.pack(side="bottom", fill="x", padx=5, pady=(2, 2))
-        self.status_label = tk.Label(self.status_frame, text="Prêt", bg="#121212", fg="#888888", font=("Arial", 9, "italic"), anchor="w")
-        self.status_label.pack(side="left")
-        
-        # Bouton rouage pour la configuration de la mémoire sémantique et du contexte
-        self.context_settings_btn = tk.Button(
-            self.status_frame,
-            text="⚙️",
-            command=self.show_context_settings_dialog,
-            bg="#121212",
-            fg="#888888",
-            activebackground="#222222",
-            activeforeground="white",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            padx=5
-        )
-        self.context_settings_btn.pack(side="right")
-
-        # Bouton de mise à jour manuelle
-        btn_text = "🔄"
-        try:
-            btn_text.encode(sys.stdout.encoding or "utf-8")
-        except Exception:
-            btn_text = "MAJ"
-
-        self.update_check_btn = tk.Button(
-            self.status_frame,
-            text=btn_text,
-            command=self.manual_update_check,
-            bg="#121212",
-            fg="#888888",
-            activebackground="#222222",
-            activeforeground="white",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            padx=5
-        )
-        self.update_check_btn.pack(side="right", padx=(0, 5))
-
-        # Conteneur pour loger le chat et la trace côte à côte
-        self.chat_and_trace_container = tk.Frame(self.right_frame, bg="#121212")
-        self.chat_and_trace_container.pack(expand=True, fill="both", padx=5, pady=5)
-
-        self.chat_area = scrolledtext.ScrolledText(self.chat_and_trace_container, wrap=tk.WORD, state='disabled', font=("Arial", 11), bg="#1e1e1e", fg="#e0e0e0", insertbackground="white", bd=0)
-        self.chat_area.pack(side="left", expand=True, fill="both")
-        
-        # Associer les événements d'entrée et de sortie pour changer le curseur sur le tag clickable_name
-        self.chat_area.tag_bind("clickable_name", "<Enter>", lambda event: self.chat_area.config(cursor="hand2"))
-        self.chat_area.tag_bind("clickable_name", "<Leave>", lambda event: self.chat_area.config(cursor=""))
-
-        # Panneau latéral de trace (masqué par défaut)
-        self.trace_panel = tk.Frame(self.chat_and_trace_container, bg="#1e1e1e", width=280, highlightbackground="#333333", highlightthickness=1)
-        self.trace_panel.pack_propagate(False)
-        
-        # Poignée de redimensionnement pour le panneau de trace
-        self.trace_resize_handle = tk.Frame(self.trace_panel, bg="#333333", width=4, cursor="size_we")
-        self.trace_resize_handle.pack(side="left", fill="y")
-        self.trace_resize_handle.bind("<Button-1>", self.start_trace_resize)
-        self.trace_resize_handle.bind("<B1-Motion>", self.drag_trace_resize)
-
-        # 1. Section trace système (haut, prend 45% de la hauteur disponible)
-        self.sys_trace_frame = tk.Frame(self.trace_panel, bg="#1e1e1e")
-        self.sys_trace_frame.pack(side="top", expand=True, fill="both", pady=(0, 2))
-        
-        self.sys_trace_title_label = tk.Label(self.sys_trace_frame, text="⚙️ Diagnostic & Contexte", bg="#1e1e1e", fg="#03dac6", font=("Arial", 9, "bold"), pady=4)
-        self.sys_trace_title_label.pack(fill="x")
-        
-        self.sys_trace_text_area = scrolledtext.ScrolledText(self.sys_trace_frame, wrap=tk.WORD, state='disabled', font=("Consolas", 9), bg="#121212", fg="#03dac6", insertbackground="white", bd=0)
-        self.sys_trace_text_area.pack(expand=True, fill="both", padx=5, pady=2)
-        
-        self.sys_trace_text_area.config(state='normal')
-        self.sys_trace_text_area.insert(tk.END, "Aucun diagnostic disponible.")
-        self.sys_trace_text_area.config(state='disabled')
-        
-        # 2. Section réflexion modèle (bas, prend 55% de la hauteur disponible)
-        self.model_trace_frame = tk.Frame(self.trace_panel, bg="#1e1e1e")
-        self.model_trace_frame.pack(side="bottom", expand=True, fill="both", pady=(2, 0))
-        
-        self.trace_title_label = tk.Label(self.model_trace_frame, text="🧠 Réflexion du modèle", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 9, "bold"), pady=4)
-        self.trace_title_label.pack(fill="x")
-        
-        self.trace_text_area = scrolledtext.ScrolledText(self.model_trace_frame, wrap=tk.WORD, state='disabled', font=("Consolas", 9), bg="#121212", fg="#88ff88", insertbackground="white", bd=0)
-        self.trace_text_area.pack(expand=True, fill="both", padx=5, pady=2)
-        
-        self.trace_text_area.config(state='normal')
-        self.trace_text_area.insert(tk.END, "Aucun contenu de trace disponible.")
-        self.trace_text_area.config(state='disabled')
-        
-        self.trace_visible = False
-
-        # Conteneur pour afficher les miniatures des pièces jointes (non packé par défaut)
-        self.attachments_frame = tk.Frame(self.right_frame, bg="#121212")
-
-        # Separator for vertical resizing of the input area
-        self.input_resize_separator = tk.Frame(self.right_frame, bg="#121212", height=6, cursor="size_ns")
-        self.input_resize_separator.pack(fill="x", padx=5, pady=2)
-        self.input_resize_separator.bind("<Button-1>", self.start_input_resize)
-        self.input_resize_separator.bind("<B1-Motion>", self.drag_input_resize)
-
-        # Zone de saisie (tk.Text pour permettre le multi-ligne)
-        self.input_frame = tk.Frame(self.right_frame, bg="#121212")
-        self.input_frame.pack(fill="x", padx=5, pady=(2, 5))
-
-        self.live_voice_controls = tk.Frame(self.right_frame, bg="#121212")
-        self.live_voice_controls.pack(fill="x", padx=5, pady=(0, 4), before=self.input_frame)
-        self.live_voice_button = tk.Button(
-            self.live_voice_controls, text="Conversation vocale", command=self.toggle_live_voice,
-            bg="#333333", fg="white", activebackground="#444444", activeforeground="white",
-            relief="flat", padx=10,
-        )
-        self.live_voice_button.pack(side="left")
-        self.live_interrupt_button = tk.Button(
-            self.live_voice_controls, text="Interrompre", command=self.interrupt_live_voice,
-            bg="#333333", fg="white", activebackground="#444444", activeforeground="white",
-            relief="flat", padx=10, state="disabled",
-        )
-
-        # Boutons à droite
-        self.help_button = tk.Button(self.input_frame, text=" ? ", command=self.show_help, bg="#444444", fg="white", activebackground="#666666", activeforeground="white", relief="flat", padx=10)
-        self.help_button.pack(side="right", fill="y", padx=(5, 0))
-
-        self.trace_toggle_btn = tk.Button(
-            self.input_frame, 
-            text="🔍 Trace", 
-            command=self.toggle_trace_panel, 
-            bg="#333333", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white", 
-            relief="flat", 
-            padx=10
-        )
-        self.trace_toggle_btn.pack(side="right", fill="y", padx=(5, 0))
-
-        self.send_button = tk.Button(self.input_frame, text="Envoyer", command=self.send_message, bg="#333333", fg="white", activebackground="#444444", activeforeground="white", relief="flat", padx=15)
-        self.send_button.pack(side="right", fill="y", padx=(5, 0))
-
-        self.mic_button = tk.Button(
-            self.input_frame, 
-            text="\u23f3", 
-            command=self.toggle_recording,
-            font=("Segoe UI", 12), 
-            bg="#2d2d2d", 
-            fg="white", 
-            activebackground="#444444", 
-            activeforeground="white",
-            relief="flat",
-            state="disabled"
-        )
-        self.mic_button.pack(side="right", fill="y", padx=(5, 0))
-
-        # Conteneur pour la zone de texte afin de permettre un redimensionnement en pixels
-        self.user_input_container = tk.Frame(self.input_frame, bg="#121212", height=70)
-        self.user_input_container.pack(side="left", expand=True, fill="both")
-        self.user_input_container.pack_propagate(False)
-
-        # Puis la zone de texte qui prend tout le reste de la place
-        self.user_input = tk.Text(self.user_input_container, font=("Arial", 11), bg="#333333", fg="white", 
-                                  insertbackground="white", relief="flat", bd=5, wrap=tk.WORD)
-        self.user_input.pack(expand=True, fill="both")
-        
-        # Bindings
-        self.attachments = []
-        self.user_input.bind("<Return>", self.handle_return)
-        self.user_input.bind("<Shift-Return>", self.handle_shift_return)
-        self.user_input.bind("<Control-v>", self.handle_paste)
-        self.user_input.bind("<Control-V>", self.handle_paste)
-
-        # Message de bienvenue
-        self.append_chat("Système", "Bienvenue ! Anna est prête. Clique sur le bouton '?' ou tape /help pour l'aide.")
-
-        # Lancement de la détection asynchrone des modèles installés
-        threading.Thread(target=self._detect_models_thread, daemon=True).start()
-
         # Configuration finale selon l'état des dépendances
         if not self.stt_manager:
-            self.mic_button.config(text="🎙️ (Off)", state="disabled", fg="#555555")
+            self.mic_button.set_icon("mic")
+            self.mic_tip.text = "Dictée vocale indisponible"
         if not self.tts_manager or not self.tts_manager.has_deps:
-            self.tts_button.config(text="🔊 Voix (Off)", state="normal", fg="#ffb74d")
-        else:
-            self.tts_button.config(text="🔊 Voix", state="normal", fg="white")
+            self.tts_button.config(text="Voix (Off)")
+            self.tts_button.set_tone("amber")
         if checker_results and "sd" in checker_results.get("disabled_features", []):
-            self.sd_generate_button.config(text="🖼️ (SD Off)", state="disabled", bg="#222222", fg="#666666")
+            self.sd_generate_button.config(text="Génération indisponible", state="disabled")
 
         # Affichage des alertes système
         if checker_results and checker_results.get("user_messages"):
@@ -598,6 +258,325 @@ class AnnaGUI:
 
         self.update_project_ui()
 
+    def _build_header(self):
+        self.header = tk.Frame(self.root, bg=neon.BACKGROUND)
+        self.header.pack(fill="x", padx=16, pady=(12, 12))
+        brand = tk.Frame(self.header, bg=neon.BACKGROUND)
+        brand.pack(fill="x", pady=(0, 9))
+
+        mark = tk.Canvas(brand, width=34, height=34, bg=neon.BACKGROUND, highlightthickness=0)
+        mark.create_polygon(10, 3, 30, 3, 30, 24, 23, 31, 3, 31, 3, 10,
+                            fill="#14233c", outline=neon.BORDER)
+        mark.create_line(3, 12, 3, 10, 10, 3, 17, 3, fill=neon.BLUE, width=2)
+        mark.create_line(30, 21, 30, 24, 23, 31, 17, 31, fill=neon.RED, width=2)
+        mark.create_line(10, 23, 16, 10, 22, 23, fill=neon.TEXT, width=2)
+        mark.create_line(12, 19, 20, 19, fill=neon.BLUE, width=2)
+        mark.pack(side="left", padx=(0, 10))
+
+        tk.Label(brand, text="ANNA", font=("Bahnschrift", 23, "bold"),
+                 bg=neon.BACKGROUND, fg=neon.TEXT).pack(side="left")
+        tk.Label(brand, text="IA LOCALE", font=(neon.MONO, 9, "bold"),
+                 bg=neon.BACKGROUND, fg=neon.BLUE).pack(side="left", padx=(12, 0), pady=(4, 0))
+
+        # Filet bicolore inspiré des bordures des bornes d'arcade.
+        rule = tk.Frame(self.header, bg=neon.BORDER, height=2)
+        rule.pack(fill="x")
+        tk.Frame(rule, bg=neon.BLUE, width=202, height=2).pack(side="left")
+        tk.Frame(rule, bg=neon.RED, width=84, height=2).pack(side="right")
+
+    def _build_sidebar(self):
+        # Zone gauche : avatar, voix, volume, modèle, génération d'images et projet.
+        scaling = float(self.root.tk.call("tk", "scaling"))
+        self.sidebar_width = max(236, round(187 * scaling))
+        self.left_panel = tk.Frame(self.main_container, bg=neon.BACKGROUND, width=self.sidebar_width)
+        self.left_panel.grid(row=0, column=0, sticky="ns", padx=(0, 14))
+        self.left_panel.pack_propagate(False)
+
+        self.avatar_size = self.sidebar_width
+        self.avatar_source = None
+        self.left_frame = tk.Frame(
+            self.left_panel, bg=neon.PANEL, width=self.avatar_size, height=self.avatar_size,
+            highlightbackground="#3b6e9e", highlightthickness=1,
+        )
+        self.left_frame.pack(side="top", anchor="center", pady=(0, 7))
+        self.left_frame.pack_propagate(False)
+
+        self.avatar_label = tk.Label(self.left_frame, text="Avatar Anna", bg=neon.PANEL,
+                                     fg=neon.MUTED, font=(neon.FONT, 10), bd=0)
+        self.avatar_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.load_avatar()
+
+        self.sidebar_controls = tk.Frame(self.left_panel, bg=neon.BACKGROUND)
+        self.sidebar_controls.pack(fill="x")
+
+        # Bouton TTS (Speaker) sous le cadre de l'avatar.
+        self.tts_button = neon.Button(self.sidebar_controls, text="Voix", icon="speaker",
+                                      command=self.show_voice_menu, compact=True)
+        self.tts_button.pack(fill="x", pady=(0, 7))
+
+        self.volume_frame = self._sidebar_card()
+        self.volume_label = tk.Label(self.volume_frame, text="Volume : 50%", bg=neon.PANEL,
+                                     fg=neon.TEXT, font=(neon.FONT, 9, "bold"))
+        self.volume_label.pack(anchor="w")
+
+        # Glissière de contrôle du volume (tk.Scale).
+        self.volume_scale = tk.Scale(
+            self.volume_frame, from_=0, to=100, orient="horizontal", length=1, width=10,
+            sliderlength=20, sliderrelief="flat", bg=neon.BLUE, troughcolor=neon.BORDER,
+            activebackground="#a7ebff", highlightthickness=0, bd=0, showvalue=False,
+            command=self.update_volume,
+        )
+        self.volume_scale.pack(fill="x", pady=(3, 0))
+        self.volume_scale.set(50)  # Correspond au volume 0.5 par défaut
+
+        self.model_frame = self._sidebar_card()
+        self.model_label = tk.Label(self.model_frame, text="Modèle", bg=neon.PANEL,
+                                    fg=neon.TEXT, font=(neon.FONT, 9, "bold"))
+        self.model_label.pack(anchor="w")
+        self.model_var = tk.StringVar(self.root, value=self.engine.model)
+        self.model_dropdown = neon.OptionMenu(self.model_frame, self.model_var, self.engine.model)
+        self.model_dropdown.pack(fill="x", pady=(3, 0))
+
+        self.sd_frame = self._sidebar_card()
+        self.sd_header = tk.Frame(self.sd_frame, bg=neon.PANEL)
+        self.sd_header.pack(fill="x")
+        self.sd_label = tk.Label(self.sd_header, text="Stable Diffusion", bg=neon.PANEL,
+                                 fg=neon.TEXT, font=(neon.FONT, 9, "bold"))
+        self.sd_label.pack(side="left")
+
+        self.sd_setup_button = neon.Button(self.sd_header, icon="settings", compact=True,
+                                           command=self.show_sd_settings_dialog)
+        self.sd_setup_button.pack(side="right")
+        ToolTip(self.sd_setup_button, "Configurer Stable Diffusion")
+
+        self.sd_checkpoint_var = tk.StringVar(self.root, value="Chargement…")
+        self.sd_checkpoint_dropdown = neon.OptionMenu(self.sd_frame, self.sd_checkpoint_var, "Chargement…")
+        self.sd_checkpoint_dropdown.pack(fill="x", pady=(2, 4))
+
+        self.sd_generate_button = neon.Button(
+            self.sd_frame, text="Générer une image", icon="image", tone="violet",
+            compact=True, command=self.toggle_image_generation_mode,
+        )
+        self.sd_generate_button.pack(fill="x")
+
+        self.project_frame = self._sidebar_card()
+        self.project_inner = tk.Frame(self.project_frame, bg=neon.PANEL)
+        self.project_inner.pack(fill="x")
+        self.open_proj_btn = neon.Button(self.project_inner, icon="folder", compact=True,
+                                         command=self.gui_open_project)
+        self.open_proj_btn.pack(side="right", padx=(4, 0))
+        self.close_proj_btn = neon.Button(self.project_inner, icon="close", tone="red", compact=True,
+                                          command=self.gui_close_project)
+        self.close_proj_btn.pack(side="right", padx=(4, 0))
+        self.project_label = tk.Label(self.project_inner, text="Aucun projet", bg=neon.PANEL,
+                                      fg=neon.TEXT, font=(neon.FONT, 9, "bold"), anchor="w")
+        self.project_label.pack(side="left", fill="x", expand=True)
+        ToolTip(self.open_proj_btn, "Ouvrir un projet ou un dossier")
+        ToolTip(self.close_proj_btn, "Fermer le projet")
+
+        self.utils_frame = tk.Frame(self.sidebar_controls, bg=neon.BACKGROUND)
+        self.utils_frame.pack(fill="x")
+        self.copy_logs_button = neon.Button(self.utils_frame, text="Copier logs & traces", icon="copy",
+                                            compact=True, command=self.copy_logs_to_clipboard)
+        self.copy_logs_button.pack(fill="x")
+
+        self.left_panel.bind("<Configure>", self._fit_sidebar)
+        self.sidebar_controls.bind("<Configure>", self._fit_sidebar)
+
+    def _sidebar_card(self):
+        card = tk.Frame(self.sidebar_controls, bg=neon.PANEL, highlightbackground=neon.BORDER,
+                        highlightthickness=1, padx=9, pady=5)
+        card.pack(fill="x", pady=(0, 7))
+        return card
+
+    def _fit_sidebar(self, _event=None):
+        """Shrink the portrait to give the controls below it their full height."""
+        size = min(self.sidebar_width, self.left_panel.winfo_height() - self.sidebar_controls.winfo_reqheight() - 7)
+        size = max(32, size)
+        if size != self.avatar_size:
+            self.avatar_size = size
+            self.left_frame.configure(width=size, height=size)
+            self._render_avatar()
+
+    def _build_workspace(self):
+        self.right_frame = tk.Frame(self.main_container, bg=neon.BACKGROUND)
+        self.right_frame.grid(row=0, column=1, sticky="nsew")
+        self.right_frame.grid_rowconfigure(0, weight=1, minsize=68)
+        self.right_frame.grid_columnconfigure(0, weight=1)
+
+        # Chat et trace côte à côte, avec une place réservée au chat.
+        self.chat_and_trace_container = tk.Frame(self.right_frame, bg=neon.BACKGROUND)
+        self.chat_and_trace_container.grid(row=0, column=0, sticky="nsew")
+        self.chat_and_trace_container.grid_columnconfigure(0, weight=1)
+        self.chat_and_trace_container.grid_rowconfigure(0, weight=1)
+
+        chat_card = tk.Frame(self.chat_and_trace_container, bg=neon.PANEL,
+                             highlightbackground=neon.BORDER, highlightthickness=1)
+        chat_card.grid(row=0, column=0, sticky="nsew")
+        chat_header = tk.Frame(chat_card, bg=neon.PANEL, padx=13, pady=8)
+        chat_header.pack(fill="x")
+        tk.Frame(chat_header, bg=neon.BLUE, width=3, height=14).pack(side="left", padx=(0, 8))
+        tk.Label(chat_header, text="Conversation", bg=neon.PANEL, fg=neon.TEXT,
+                 font=(neon.FONT, 11, "bold")).pack(side="left")
+
+        chat_frame, self.chat_area = neon.text_with_scrollbar(
+            chat_card, horizontal=True, wrap=tk.WORD, state="disabled",
+            width=1, height=1, font=(neon.FONT, 11),
+            bg=neon.FIELD, fg=neon.TEXT, bd=0, highlightthickness=0, padx=15, pady=8,
+            spacing1=3, spacing3=3,
+        )
+        chat_frame.pack(expand=True, fill="both")
+        self.chat_area.tag_config("bold", font=(neon.FONT, 11, "bold"), foreground=neon.VIOLET)
+        self.chat_area.tag_config("clickable_name", foreground=neon.BLUE, underline=True)
+        self.chat_area.tag_config("embedded_card", wrap="none")
+
+        # Changer le curseur sur les noms cliquables (lecture à voix haute).
+        self.chat_area.tag_bind("clickable_name", "<Enter>", lambda event: self.chat_area.config(cursor="hand2"))
+        self.chat_area.tag_bind("clickable_name", "<Leave>", lambda event: self.chat_area.config(cursor=""))
+
+        # Panneau de trace masqué par défaut, avec poignée de redimensionnement.
+        self.trace_visible = False
+        self.trace_width = 280
+        self.trace_panel = tk.Frame(self.chat_and_trace_container, bg=neon.PANEL,
+                                    width=self.trace_width, highlightbackground=neon.BORDER, highlightthickness=1)
+        self.trace_panel.pack_propagate(False)
+        self.trace_resize_handle = tk.Frame(self.trace_panel, bg="#41638e", width=5, cursor="size_we")
+        self.trace_resize_handle.pack(side="left", fill="y")
+        self.trace_resize_handle.bind("<Button-1>", self.start_trace_resize)
+        self.trace_resize_handle.bind("<B1-Motion>", self.drag_trace_resize)
+        self.chat_and_trace_container.bind("<Configure>", self._fit_trace)
+
+        self.sys_trace_frame, self.sys_trace_title_label, self.sys_trace_text_area = self._build_trace_section(
+            "Diagnostic & contexte", neon.BLUE, "Aucun diagnostic disponible.",
+        )
+        self.model_trace_frame, self.trace_title_label, self.trace_text_area = self._build_trace_section(
+            "Réflexion du modèle", neon.VIOLET, "Aucun contenu de trace disponible.",
+        )
+
+        # Miniatures des pièces jointes, masquées quand la liste est vide.
+        self.attachments_frame = ScrollPanel(self.right_frame, background=neon.BACKGROUND, horizontal=True)
+        self.attachments_frame.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        self.attachments_frame.grid_remove()
+
+        self._build_composer()
+        self._build_status()
+        self.right_frame.bind("<Configure>", self._fit_input)
+        self.attachments_frame.bind("<Configure>", self._fit_input)
+
+    def _build_trace_section(self, title, colour, placeholder):
+        section = tk.Frame(self.trace_panel, bg=neon.PANEL)
+        section.pack(side="top", expand=True, fill="both")
+        label = tk.Label(section, text=title, bg=neon.PANEL, fg=colour, font=(neon.FONT, 9, "bold"), pady=5)
+        label.pack(fill="x")
+        frame, text = neon.text_with_scrollbar(
+            section, wrap=tk.WORD, width=1, height=1, font=(neon.MONO, 9),
+            bg=neon.FIELD, fg=neon.TEXT, bd=0, highlightthickness=0, padx=7, pady=5,
+        )
+        frame.pack(expand=True, fill="both")
+        text.insert(tk.END, placeholder)
+        text.configure(state="disabled")
+        return section, label, text
+
+    def _build_composer(self):
+        # Poignée de redimensionnement vertical de la saisie.
+        self.input_resize_separator = tk.Frame(self.right_frame, bg=neon.BACKGROUND, height=11, cursor="size_ns")
+        self.input_resize_separator.grid(row=2, column=0, sticky="ew")
+        grip = tk.Frame(self.input_resize_separator, bg="#4b678e", width=32, height=3, cursor="size_ns")
+        grip.place(relx=0.5, rely=0.5, anchor="center")
+        self.input_resize_separator.bind("<Button-1>", self.start_input_resize)
+        self.input_resize_separator.bind("<B1-Motion>", self.drag_input_resize)
+        grip.bind("<Button-1>", self.start_input_resize)
+        grip.bind("<B1-Motion>", self.drag_input_resize)
+
+        self.live_voice_controls = tk.Frame(self.right_frame, bg=neon.BACKGROUND)
+        self.live_voice_controls.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        self.live_voice_button = neon.Button(
+            self.live_voice_controls, text="Conversation vocale", icon="voice", tone="red", compact=True,
+            command=self.toggle_live_voice,
+        )
+        self.live_voice_button.pack(side="left")
+        self.live_interrupt_button = neon.Button(
+            self.live_voice_controls, text="Interrompre", icon="close", tone="red",
+            compact=True, command=self.interrupt_live_voice, state="disabled",
+        )
+
+        self.input_frame = tk.Frame(self.right_frame, bg=neon.PANEL, padx=8, pady=7,
+                                    highlightbackground=neon.BORDER, highlightthickness=1)
+        self.input_frame.grid(row=4, column=0, sticky="ew")
+        self.input_frame.grid_columnconfigure(0, weight=1, minsize=118)
+
+        # Boutons à droite de la saisie, dans leur ordre d'origine.
+        self.mic_button = neon.Button(
+            self.input_frame, icon="wait", compact=True, command=self.toggle_recording, state="disabled",
+        )
+        self.send_button = neon.Button(self.input_frame, text="Envoyer", icon="send", tone="primary",
+                                       command=self.send_message)
+        self.trace_toggle_btn = neon.Button(self.input_frame, text="Trace", icon="search", tone="violet",
+                                            compact=True, command=self.toggle_trace_panel)
+        self.help_button = neon.Button(self.input_frame, text="?", tone="red", compact=True, command=self.show_help)
+        for column, button in enumerate((self.mic_button, self.send_button, self.trace_toggle_btn, self.help_button), 1):
+            button.grid(row=0, column=column, sticky="ew", padx=(5, 0))
+        self.mic_tip = ToolTip(self.mic_button, "Dictée vocale")
+        ToolTip(self.help_button, "Aide et commandes")
+
+        # Zone de texte multiligne, redimensionnable en pixels.
+        self.input_height = 68
+        self.user_input_container = tk.Frame(self.input_frame, bg=neon.FIELD, height=self.input_height)
+        self.user_input_container.grid(row=0, column=0, sticky="nsew")
+        self.user_input_container.pack_propagate(False)
+        self.user_input = tk.Text(
+            self.user_input_container, width=1, height=1, wrap=tk.WORD, font=(neon.FONT, 11),
+            bg=neon.FIELD, fg=neon.TEXT, bd=0, padx=10, pady=8,
+            highlightbackground=neon.BORDER, highlightcolor=neon.BLUE, highlightthickness=1,
+        )
+        self.user_input.pack(expand=True, fill="both")
+
+        self.attachments = []
+        self.user_input.bind("<Return>", self.handle_return)
+        self.user_input.bind("<Shift-Return>", self.handle_shift_return)
+        self.user_input.bind("<Control-v>", self.handle_paste)
+        self.user_input.bind("<Control-V>", self.handle_paste)
+
+    def _build_status(self):
+        self.status_frame = tk.Frame(self.right_frame, bg=neon.BACKGROUND)
+        self.status_frame.grid(row=5, column=0, sticky="ew", pady=(5, 0))
+
+        self.context_settings_btn = neon.Button(self.status_frame, icon="settings", compact=True,
+                                                command=self.show_context_settings_dialog)
+        self.context_settings_btn.pack(side="right")
+        self.update_check_btn = neon.Button(self.status_frame, icon="refresh", compact=True,
+                                            command=self.manual_update_check)
+        self.update_check_btn.pack(side="right", padx=(0, 4))
+        ToolTip(self.context_settings_btn, "Réglages de l’application")
+        ToolTip(self.update_check_btn, "Vérifier les mises à jour")
+
+        self.status_dot = tk.Label(self.status_frame, text="●", bg=neon.BACKGROUND, fg=neon.BLUE,
+                                   font=(neon.FONT, 8))
+        self.status_dot.pack(side="left", padx=(5, 3))
+        self.status_label = tk.Label(self.status_frame, bg=neon.BACKGROUND,
+                                     font=(neon.FONT, 9), anchor="w")
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self._render_status()
+
+    def _size_main_window(self):
+        """Derive the minimum size from both control columns, including the live controls."""
+        self.root.update_idletasks()
+        right_width = max(
+            self.input_frame.winfo_reqwidth(),
+            self.live_voice_button.winfo_reqwidth() + self.live_interrupt_button.winfo_reqwidth() + 6,
+        )
+        min_width = max(660, self.sidebar_width + 46 + right_width)
+        min_height = max(450, self.header.winfo_reqheight() + self.sidebar_controls.winfo_reqheight() + 103)
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        self.root.minsize(min_width, min_height)
+        width = max(min_width, min(1136, screen_width - 48))
+        height = max(min_height, min(800, screen_height - 90))
+        x = max(0, (screen_width - width) // 2)
+        y = max(0, (screen_height - height - 64) // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.deiconify()
+
     def update_project_ui(self):
         """Met à jour l'affichage du projet/dossier courant dans l'interface."""
         working_dir = getattr(self.files, "working_dir", None)
@@ -605,9 +584,9 @@ class AnnaGUI:
             folder_name = os.path.basename(working_dir)
             if not folder_name:  # Pour les répertoires racines comme C:\
                 folder_name = str(working_dir)
-            self.project_label.config(text=f"📁 {folder_name}", fg="#03dac6")
+            self.project_label.config(text=folder_name, fg=neon.BLUE)
         else:
-            self.project_label.config(text="📁 Aucun projet", fg="#e0e0e0")
+            self.project_label.config(text="Aucun projet", fg=neon.MUTED)
 
     def gui_open_project(self):
         directory = filedialog.askdirectory(parent=self.root, title="Ouvrir un projet ou un dossier")
@@ -905,7 +884,9 @@ class AnnaGUI:
         if self.live_voice_session is not None:
             self._stop_live_voice()
             return
-        if self.generating or self.dictation_busy:
+        if not self._personal_data_ready():
+            return
+        if self.generating or self.dictation_busy or self._send_when_model_ready:
             self.root.bell()
             return
         if not self.stt_manager:
@@ -919,16 +900,18 @@ class AnnaGUI:
             self.live_stt_manager = STTManager(model_name="small")
         self.tts_manager.stop()
         self.current_tts_tag = None
+        self._retry_model_loading()
         self.live_voice_session = LiveVoiceSession(
             self.live_stt_manager, self.tts_manager, self.engine, self.memory,
-            conversation=self.ctrl.conversation,
+            conversation=self.ctrl.conversation, model_loading=self.model_loading,
         )
         self.set_input_state(False)
         self.mic_button.config(state="disabled")
-        self.tts_button.config(text="🔊 Voix", fg="white", state="disabled")
+        self.tts_button.config(text="Voix", state="disabled")
         self.open_proj_btn.config(state="disabled")
         self.close_proj_btn.config(state="disabled")
-        self.live_voice_button.config(text="Terminer le direct", bg="#03dac6", fg="#121212")
+        self.live_voice_button.config(text="Terminer le direct")
+        self.live_voice_button.set_tone("primary")
         self.live_interrupt_button.pack(side="left", padx=(6, 0))
         self._set_live_voice_phase("starting")
         self.live_voice_session.start()
@@ -947,6 +930,7 @@ class AnnaGUI:
         messages = {
             "starting": "Préparation de Whisper pour le direct…",
             "warming": "Chargement du modèle Ollama…",
+            "opening_audio": "Ouverture du micro…",
             "listening": "Micro ouvert · Anna t’écoute",
             "user_speaking": "Anna t’écoute · tu as la parole",
             "barge_in": "Anna interrompue · tu as la parole",
@@ -982,6 +966,10 @@ class AnnaGUI:
                 self.append_chat("Vous", text)
             elif kind == "assistant":
                 self.append_chat(self.memory.assistant_profile.get("nom", "Anna"), text)
+            elif kind == "emotion" and self.live_voice_phase != "stopping":
+                self.update_avatar(text)
+            elif kind == "trace":
+                self.append_sys_trace(text)
             elif kind == "state" and self.live_voice_phase != "stopping":
                 self._set_live_voice_phase(text)
 
@@ -991,7 +979,8 @@ class AnnaGUI:
         if self.close_after_live_voice:
             self.on_close()
             return
-        self.live_voice_button.config(text="Conversation vocale", state="normal", bg="#333333", fg="white")
+        self.live_voice_button.config(text="Conversation vocale", state="normal")
+        self.live_voice_button.set_tone("red")
         self.live_interrupt_button.pack_forget()
         self.tts_button.config(state="normal")
         self.open_proj_btn.config(state="normal")
@@ -1003,16 +992,22 @@ class AnnaGUI:
 
     def _on_stt_ready(self):
         def update():
-            self.mic_button.config(
-                text="🎙️", state="disabled" if self.live_voice_session else "normal", fg="white",
-            )
+            self.mic_button.set_icon("mic")
+            self.mic_tip.text = "Dictée vocale"
+            self.mic_button.config(state="disabled" if self.live_voice_session else "normal")
         self.root.after(0, update)
 
     def _on_stt_error(self, err_msg):
-        self.root.after(0, lambda: self.mic_button.config(text="\u274c", state="disabled"))
+        def update():
+            self.mic_button.set_icon("close")
+            self.mic_button.config(state="disabled")
+            self.mic_tip.text = "Dictée vocale indisponible"
+        self.root.after(0, update)
 
     def toggle_recording(self):
         if not self.stt_manager or self.live_voice_session is not None:
+            return
+        if not self._personal_data_ready():
             return
         if not self.stt_manager.is_recording:
             success, msg = self.stt_manager.start_recording(
@@ -1021,11 +1016,15 @@ class AnnaGUI:
             )
             if success:
                 self.dictation_busy = True
-                self.mic_button.config(text="🔴", fg="red")
+                self.mic_button.set_icon("recording")
+                self.mic_button.set_tone("red")
+                self.mic_tip.text = "Arrêter la dictée"
             else:
                 print(f"[GUI] Erreur STT: {msg}")
         else:
-            self.mic_button.config(text="🔄", fg="yellow", state="disabled")
+            self.mic_button.set_icon("wait")
+            self.mic_button.config(state="disabled")
+            self.mic_tip.text = "Transcription en cours"
             self.stt_manager.stop_recording()
 
     def _on_phrase_transcribed(self, text):
@@ -1044,7 +1043,10 @@ class AnnaGUI:
     def _on_all_done(self):
         def reset_gui():
             self.dictation_busy = False
-            self.mic_button.config(text="🎙️", fg="white", state="normal")
+            self.mic_button.set_icon("mic")
+            self.mic_button.set_tone("blue")
+            self.mic_button.config(state="normal")
+            self.mic_tip.text = "Dictée vocale"
         self.root.after(0, reset_gui)
 
     def show_voice_menu(self):
@@ -1059,7 +1061,8 @@ class AnnaGUI:
                 self.install_tts_dependencies()
             return
             
-        menu = tk.Menu(self.root, tearoff=0, bg="#333333", fg="white", activebackground="#03dac6", activeforeground="black")
+        menu = tk.Menu(self.root, tearoff=0)
+        neon.style_menu(menu)
         
         # Parcourir toutes les voix configurées dans PIPER_VOICES
         for voice_id, info in self.tts_manager.PIPER_VOICES.items():
@@ -1109,16 +1112,16 @@ class AnnaGUI:
                 progress_win = tk.Toplevel(self.root)
                 progress_win.title("Téléchargement de voix")
                 progress_win.geometry("320x130")
-                progress_win.configure(bg="#1e1e1e")
+                progress_win.configure(bg=neon.PANEL)
                 progress_win.transient(self.root)
                 progress_win.grab_set()
                 progress_win.geometry(f"+{self.root.winfo_x() + 150}+{self.root.winfo_y() + 150}")
                 progress_win.protocol("WM_DELETE_WINDOW", lambda: None)
                 
-                title_lbl = tk.Label(progress_win, text="📥 Téléchargement de la voix...", bg="#1e1e1e", fg="white", font=("Arial", 10, "bold"))
+                title_lbl = tk.Label(progress_win, text="📥 Téléchargement de la voix...", bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 10, "bold"))
                 title_lbl.pack(pady=(25, 10))
                 
-                sub_lbl = tk.Label(progress_win, text="Veuillez patienter...", bg="#1e1e1e", fg="#888888", font=("Arial", 8, "italic"))
+                sub_lbl = tk.Label(progress_win, text="Veuillez patienter...", bg=neon.PANEL, fg=neon.MUTED, font=(neon.FONT, 8, "italic"))
                 sub_lbl.pack(pady=(0, 10))
                 
                 def on_progress(text):
@@ -1176,16 +1179,16 @@ class AnnaGUI:
                 progress_win = tk.Toplevel(parent_dialog)
                 progress_win.title("Téléchargement de voix")
                 progress_win.geometry("320x130")
-                progress_win.configure(bg="#1e1e1e")
+                progress_win.configure(bg=neon.PANEL)
                 progress_win.transient(parent_dialog)
                 progress_win.grab_set()
                 progress_win.geometry(f"+{parent_dialog.winfo_x() + 65}+{parent_dialog.winfo_y() + 120}")
                 progress_win.protocol("WM_DELETE_WINDOW", lambda: None)
                 
-                title_lbl = tk.Label(progress_win, text="📥 Téléchargement de la voix...", bg="#1e1e1e", fg="white", font=("Arial", 10, "bold"))
+                title_lbl = tk.Label(progress_win, text="📥 Téléchargement de la voix...", bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 10, "bold"))
                 title_lbl.pack(pady=(25, 10))
                 
-                sub_lbl = tk.Label(progress_win, text="Veuillez patienter...", bg="#1e1e1e", fg="#888888", font=("Arial", 8, "italic"))
+                sub_lbl = tk.Label(progress_win, text="Veuillez patienter...", bg=neon.PANEL, fg=neon.MUTED, font=(neon.FONT, 8, "italic"))
                 sub_lbl.pack(pady=(0, 10))
                 
                 def on_progress(text):
@@ -1222,7 +1225,7 @@ class AnnaGUI:
         progress_win = tk.Toplevel(self.root)
         progress_win.title("Installation des dépendances TTS")
         progress_win.geometry("450x300")
-        progress_win.configure(bg="#1e1e1e")
+        progress_win.configure(bg=neon.PANEL)
         progress_win.transient(self.root)
         progress_win.grab_set()
         progress_win.geometry(f"+{self.root.winfo_x() + 100}+{self.root.winfo_y() + 100}")
@@ -1230,24 +1233,24 @@ class AnnaGUI:
         tk.Label(
             progress_win,
             text="📥 Installation des dépendances de synthèse vocale...",
-            bg="#1e1e1e",
-            fg="#bb86fc",
-            font=("Arial", 11, "bold")
+            bg=neon.PANEL,
+            fg=neon.VIOLET,
+            font=(neon.FONT, 11, "bold")
         ).pack(pady=(15, 5))
         
         tk.Label(
             progress_win,
             text="Installation de sounddevice, numpy et piper-tts via pip.\nCela peut prendre une minute...",
-            bg="#1e1e1e",
-            fg="#e0e0e0",
+            bg=neon.PANEL,
+            fg=neon.TEXT,
             justify="center"
         ).pack(pady=(0, 10))
         
         log_text = tk.Text(
             progress_win,
-            font=("Consolas", 8),
-            bg="#121212",
-            fg="#88ff88",
+            font=(neon.MONO, 8),
+            bg=neon.BACKGROUND,
+            fg=neon.GREEN,
             height=10,
             relief="flat"
         )
@@ -1283,8 +1286,10 @@ class AnnaGUI:
                         try:
                             from tts_manager import TTSManager
                             self.tts_manager = TTSManager()
+                            self.update_volume(self.volume_scale.get())
                             if self.tts_manager.has_deps:
-                                self.tts_button.config(text="🔊 Voix", fg="white", state="normal")
+                                self.tts_button.config(text="Voix", state="normal")
+                                self.tts_button.set_tone("blue")
                                 messagebox.showinfo("Succès", "Dépendances de synthèse vocale installées avec succès !", parent=self.root)
                                 self.show_voice_menu()
                             else:
@@ -1304,24 +1309,20 @@ class AnnaGUI:
     def _on_tts_download_progress(self, msg):
         self.root.after(0, lambda: self.tts_button.config(text=msg))
         if msg == "Voix pr\u00eate.":
-            self.root.after(2000, lambda: self.tts_button.config(text="🔊 Voix"))
+            self.root.after(2000, lambda: self.tts_button.config(text="Voix"))
 
     def update_volume(self, val):
-        """Met à jour le volume dans le TTSManager et actualise le label."""
+        """Règle le volume de la lecture vocale et de la conversation en direct."""
         volume_pct = int(val)
         volume_float = volume_pct / 100.0
         if self.tts_manager:
             self.tts_manager.volume = volume_float
         
-        # Mettre à jour dynamiquement l'icône et le texte
+        # Mettre à jour le niveau affiché.
         if volume_pct == 0:
-            self.volume_label.config(text="🔇 Volume : Muet")
-        elif volume_pct < 30:
-            self.volume_label.config(text=f"🔈 Volume : {volume_pct}%")
-        elif volume_pct < 70:
-            self.volume_label.config(text=f"🔉 Volume : {volume_pct}%")
+            self.volume_label.config(text="Volume : Muet")
         else:
-            self.volume_label.config(text=f"🔊 Volume : {volume_pct}%")
+            self.volume_label.config(text=f"Volume : {volume_pct}%")
 
     def play_tts(self, message, tag_id):
         if self.live_voice_session is not None:
@@ -1338,17 +1339,17 @@ class AnnaGUI:
         self.current_tts_tag = tag_id
 
         def on_start():
-            self.root.after(0, lambda: self.tts_button.config(text="🔊 Lecture...", fg="#03dac6"))
+            self.root.after(0, lambda: self.tts_button.config(text="Lecture…"))
             
         def on_finish():
             self.current_tts_tag = None
-            self.root.after(0, lambda: self.tts_button.config(text="🔊 Voix", fg="white"))
+            self.root.after(0, lambda: self.tts_button.config(text="Voix"))
             
         self.tts_manager.speak(message, on_start=on_start, on_finish=on_finish)
 
     def load_avatar(self, emotion="neutral"):
         """Cherche une image dans le dossier avatars selon l'émotion et l'affiche."""
-        avatar_dir = "avatars"
+        avatar_dir = storage.project / "avatars"
         img_path = os.path.join(avatar_dir, f"{emotion}.png")
 
         # Si l'image d'émotion n'existe pas, on tente neutral.png
@@ -1357,7 +1358,7 @@ class AnnaGUI:
         
         # Si toujours rien, on regarde l'ancien dossier 'avatar' par compatibilité
         if not os.path.exists(img_path):
-            old_avatar_dir = "avatar"
+            old_avatar_dir = storage.project / "avatar" if storage.legacy_pending else storage.path("avatar")
             if os.path.exists(old_avatar_dir):
                 valid_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp')
                 images = [f for f in os.listdir(old_avatar_dir) if f.lower().endswith(valid_extensions)]
@@ -1366,15 +1367,20 @@ class AnnaGUI:
 
         if os.path.exists(img_path):
             try:
-                # Ouvrir et redimensionner
-                img = Image.open(img_path)
-                img = img.resize((256, 256), Image.Resampling.LANCZOS)
-                
-                # Convertir pour Tkinter
-                self.tk_avatar = ImageTk.PhotoImage(img)
-                self.avatar_label.config(image=self.tk_avatar, text="")
+                with Image.open(img_path) as image:
+                    width = self.sidebar_width
+                    self.avatar_source = image.resize((width, width), Image.Resampling.LANCZOS)
+                self._render_avatar()
             except Exception as e:
                 print(f"Erreur chargement avatar: {e}")
+
+    def _render_avatar(self):
+        if self.avatar_source is None:
+            return
+        size = self.avatar_size - 4
+        portrait = self.avatar_source.resize((size, size), Image.Resampling.LANCZOS)
+        self.tk_avatar = ImageTk.PhotoImage(portrait, master=self.root)
+        self.avatar_label.config(image=self.tk_avatar, text="")
 
     def update_avatar(self, emotion):
         """Met à jour l'avatar de manière sécurisée (thread-safe si appelé via after)."""
@@ -1382,16 +1388,19 @@ class AnnaGUI:
 
     def toggle_trace_panel(self):
         if self.trace_visible:
-            self.trace_panel.pack_forget()
+            self.trace_panel.grid_remove()
             self.trace_visible = False
-            self.trace_toggle_btn.config(bg="#333333", fg="white")
+            self.trace_toggle_btn.set_tone("violet")
         else:
-            # Réorganiser le packing pour donner la priorité de dimension au panneau de trace
-            self.chat_area.pack_forget()
-            self.trace_panel.pack(side="right", fill="both", padx=(5, 0))
-            self.chat_area.pack(side="left", expand=True, fill="both")
             self.trace_visible = True
-            self.trace_toggle_btn.config(bg="#bb86fc", fg="black")
+            self._fit_trace()
+            self.trace_panel.grid(row=0, column=1, sticky="ns", padx=(8, 0))
+            self.trace_toggle_btn.set_tone("primary")
+
+    def _fit_trace(self, _event=None):
+        if self.trace_visible:
+            width = min(self.trace_width, max(150, self.chat_and_trace_container.winfo_width() // 2))
+            self.trace_panel.configure(width=width)
 
     def start_trace_resize(self, event):
         self.trace_drag_start_x = event.x_root
@@ -1399,15 +1408,9 @@ class AnnaGUI:
 
     def drag_trace_resize(self, event):
         dx = event.x_root - self.trace_drag_start_x
-        new_width = self.trace_drag_start_width - dx
-        if new_width < 150:
-            new_width = 150
-        max_width = int(self.chat_and_trace_container.winfo_width() * 0.5)
-        if max_width < 150:
-            max_width = 150
-        if new_width > max_width:
-            new_width = max_width
-        self.trace_panel.config(width=new_width)
+        max_width = max(150, self.chat_and_trace_container.winfo_width() // 2)
+        self.trace_width = min(max(150, self.trace_drag_start_width - dx), max_width)
+        self._fit_trace()
 
     def start_input_resize(self, event):
         self.input_drag_start_y = event.y_root
@@ -1415,15 +1418,19 @@ class AnnaGUI:
 
     def drag_input_resize(self, event):
         dy = event.y_root - self.input_drag_start_y
-        new_height = self.input_drag_start_height - dy
-        if new_height < 45:
-            new_height = 45
-        max_height = int(self.right_frame.winfo_height() * 0.4)
-        if max_height < 45:
-            max_height = 45
-        if new_height > max_height:
-            new_height = max_height
-        self.user_input_container.config(height=new_height)
+        self.input_height = min(max(45, self.input_drag_start_height - dy), self._max_input_height())
+        self._fit_input()
+
+    def _max_input_height(self):
+        other_rows = (68 + 16 + self.input_resize_separator.winfo_reqheight()
+                      + self.live_voice_controls.winfo_reqheight() + 6 + self.status_frame.winfo_reqheight() + 5)
+        if self.attachments:
+            other_rows += self.attachments_frame.winfo_reqheight() + 5
+        height = self.right_frame.winfo_height()
+        return max(45, min(int(height * 0.4), height - other_rows))
+
+    def _fit_input(self, _event=None):
+        self.user_input_container.configure(height=min(self.input_height, self._max_input_height()))
 
     def update_trace_content(self, text):
         try:
@@ -1465,11 +1472,25 @@ class AnnaGUI:
             pass
 
     def update_status(self, text, active=True):
+        self._status = (text, active)
+        self._render_status()
+
+    def _render_status(self):
+        text, active = self._status
+        model = self.model_loading.state
+        color = neon.BLUE if active else neon.MUTED
+        dot = neon.BLUE if active else neon.GREEN
+        if model.phase == "idle":
+            text, color, dot = "Préparation d’Ollama…", neon.BLUE, neon.BLUE
+        elif model.phase == "loading":
+            text, color, dot = f"Chargement du modèle {model.model}…", neon.BLUE, neon.BLUE
+        elif model.error:
+            text, color, dot = model.error, neon.RED, neon.RED
+        elif text == "Prêt" and model.phase == "remote":
+            text, color, dot = "Modèle distant · géré par Ollama", neon.MUTED, neon.MUTED
         try:
-            if active:
-                self.status_label.config(text=text, fg="#03dac6")
-            else:
-                self.status_label.config(text=text, fg="#888888")
+            self.status_label.config(text=text, fg=color)
+            self.status_dot.config(fg=dot)
         except Exception:
             pass
 
@@ -1555,8 +1576,6 @@ class AnnaGUI:
             self.chat_area.config(state='disabled')
             self.chat_area.yview(tk.END)
             
-            self.chat_area.tag_config("bold", font=("Arial", 11, "bold"), foreground="#bb86fc")
-            self.chat_area.tag_config("clickable_name", foreground="#03dac6", underline=True)
             
             if self.current_streaming_tag:
                 cleaned_for_tts = self.clean_chat_text_blocks(full_text)
@@ -1607,9 +1626,14 @@ class AnnaGUI:
             
         self.chat_area.config(state='disabled')
         self.chat_area.yview(tk.END)
-        # Couleurs des tags pour le mode sombre
-        self.chat_area.tag_config("bold", font=("Arial", 11, "bold"), foreground="#bb86fc") # Une touche de violet pour les noms
-        self.chat_area.tag_config("clickable_name", foreground="#03dac6", underline=True)
+
+    def _append_chat_window(self, widget):
+        """Keep embedded cards scrollable without changing paragraph wrapping."""
+        self.chat_area.insert(tk.END, "\n")
+        start = self.chat_area.index("end-1c")
+        self.chat_area.window_create(tk.END, window=widget)
+        self.chat_area.tag_add("embedded_card", start, "end-1c")
+        self.chat_area.insert(tk.END, "\n")
 
     def append_chat_image(self, image_to_show):
         """Affiche une miniature de l'image insérée dans le fil de discussion."""
@@ -1626,12 +1650,10 @@ class AnnaGUI:
             self.chat_photos.append(photo)
             
             # Label pour afficher l'image
-            img_lbl = tk.Label(self.chat_area, image=photo, bg="#1e1e1e", highlightthickness=1, highlightbackground="#333333")
+            img_lbl = tk.Label(self.chat_area, image=photo, bg=neon.PANEL, highlightthickness=1, highlightbackground=neon.BORDER)
             
             # Insérer une nouvelle ligne et le label
-            self.chat_area.insert(tk.END, "\n")
-            self.chat_area.window_create(tk.END, window=img_lbl)
-            self.chat_area.insert(tk.END, "\n")
+            self._append_chat_window(img_lbl)
         except Exception as e:
             print(f"[GUI ERROR] Impossible d'afficher l'image dans le chat : {e}")
         self.chat_area.config(state='disabled')
@@ -1702,56 +1724,51 @@ class AnnaGUI:
 
     def update_attachments_ui(self):
         # Supprimer tous les widgets existants dans la zone des miniatures
-        for widget in self.attachments_frame.winfo_children():
+        strip = self.attachments_frame
+        for widget in strip.body.winfo_children():
             widget.destroy()
             
         if not self.attachments:
-            self.attachments_frame.pack_forget()
+            strip.grid_remove()
+            self._fit_input()
             return
             
         # Afficher le cadre au-dessus de la saisie
-        self.attachments_frame.pack(before=self.input_resize_separator, fill="x", padx=5, pady=(0, 5))
+        strip.grid()
         
         # Conserver les références d'images Tkinter pour empêcher le garbage collection
         self.attachment_photos = []
         
-        for idx, att in enumerate(self.attachments):
+        for att in self.attachments:
             if att.get_type() == "image":
-                thumb_frame = tk.Frame(self.attachments_frame, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-                thumb_frame.pack(side="left", padx=5, pady=2)
+                thumb_frame = tk.Frame(strip.body, bg=neon.PANEL, highlightbackground=neon.BORDER, highlightthickness=1)
+                thumb_frame.pack(side="left", padx=(0, 6), pady=2)
                 
                 try:
                     img_copy = att.image.copy()
-                    img_copy.thumbnail((60, 60), Image.Resampling.LANCZOS)
+                    img_copy.thumbnail((44, 44), Image.Resampling.LANCZOS)
                     photo = ImageTk.PhotoImage(img_copy)
                     self.attachment_photos.append(photo)
                     
-                    img_label = tk.Label(thumb_frame, image=photo, bg="#1e1e1e")
+                    img_label = tk.Label(thumb_frame, image=photo, bg=neon.PANEL)
                     img_label.pack(side="left", padx=(5, 2), pady=5)
                 except Exception as e:
                     print(f"[GUI ERROR] Miniature échouée : {e}")
-                    err_lbl = tk.Label(thumb_frame, text="[IMG]", bg="#1e1e1e", fg="white")
+                    err_lbl = tk.Label(thumb_frame, text="[IMG]", bg=neon.PANEL, fg=neon.TEXT)
                     err_lbl.pack(side="left", padx=(5, 2), pady=5)
                 
                 disp_name = att.get_display_name()
                 if len(disp_name) > 15:
                     disp_name = disp_name[:12] + "..."
-                name_lbl = tk.Label(thumb_frame, text=disp_name, bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 9))
+                name_lbl = tk.Label(thumb_frame, text=disp_name, bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 9))
                 name_lbl.pack(side="left", padx=2, pady=5)
                 
-                btn_remove = tk.Button(
-                    thumb_frame, 
-                    text="❌", 
+                btn_remove = neon.Button(
+                    thumb_frame, icon="close", tone="red", compact=True,
                     command=lambda a=att: self.remove_attachment(a),
-                    bg="#1e1e1e", 
-                    fg="#cf6679", 
-                    activebackground="#333333", 
-                    activeforeground="#cf6679",
-                    relief="flat", 
-                    bd=0,
-                    cursor="hand2"
                 )
                 btn_remove.pack(side="left", padx=(2, 5), pady=5)
+                ToolTip(btn_remove, "Retirer la pièce jointe")
 
     def remove_attachment(self, attachment):
         if attachment in self.attachments:
@@ -1797,25 +1814,31 @@ Note : Shift + Entrée pour un saut de ligne."""
     def set_input_state(self, enabled=True):
         def do_update():
             try:
-                can_type = enabled and self.live_voice_session is None
+                can_type = enabled and self.live_voice_session is None and not self._send_when_model_ready
                 state = "normal" if can_type else "disabled"
                 self.user_input.config(state=state)
                 self.send_button.config(state=state)
-                if can_type:
-                    self.send_button.config(bg="#333333", fg="white")
-                else:
-                    self.send_button.config(bg="#222222", fg="#666666")
+                self.model_dropdown.config(state="disabled" if self.generating else "normal")
             except Exception:
                 pass
         self.root.after(0, do_update)
 
     def send_message(self):
-        if self.generating or self.live_voice_session is not None:
+        if self.generating or self.live_voice_session is not None or self._send_when_model_ready:
+            return
+        if not self._personal_data_ready():
             return
 
         msg = self.user_input.get("1.0", tk.END).strip()
         if not msg and not self.attachments:
             return
+
+        if not msg.startswith('/') and not self.ctrl.image_manager.is_active():
+            self._retry_model_loading()
+            if self.model_loading.state.phase not in ("ready", "remote"):
+                self._send_when_model_ready = True
+                self.set_input_state(False)
+                return
 
         # 1. Vérifier la présence d'images
         has_image = any(att.get_type() == "image" for att in self.attachments)
@@ -1838,7 +1861,7 @@ Note : Shift + Entrée pour un saut de ligne."""
         for att in self.attachments:
             if att.get_type() == "image":
                 try:
-                    path = att.prepare_for_api("data/attachments")
+                    path = att.prepare_for_api()
                     image_paths.append(path)
                 except Exception as prep_err:
                     self.append_chat("Système", f"⚠️ Erreur de préparation d'image : {prep_err}")
@@ -1896,8 +1919,10 @@ Note : Shift + Entrée pour un saut de ligne."""
                 if slash_result.get("action") == "help":
                     self.show_help()
                 elif slash_result.get("action") == "change_model":
+                    self._allow_model_fallback = False
                     self.append_chat("Système", slash_result.get("message"))
                     self.model_var.set(self.ctrl.engine.model)
+                    self._request_model_load(self.ctrl.engine.model)
                 else:
                     self.append_chat("Système", slash_result.get("message"))
                 return
@@ -2016,15 +2041,15 @@ Note : Shift + Entrée pour un saut de ligne."""
                     return
                 elif res_type == "image_simulation_result":
                     self.show_image_simulation_block(result.get("content"))
-                    self.sd_generate_button.config(text="🖼️ Générer une Image", bg="#333333", fg="white")
+                    self._set_image_button_active(False)
                     return
                 elif res_type == "image_generation_result":
                     self.show_real_image_block(result.get("content"))
-                    self.sd_generate_button.config(text="🖼️ Générer une Image", bg="#333333", fg="white")
+                    self._set_image_button_active(False)
                     return
                 elif res_type == "image_cancelled":
                     self.append_chat("Système", result.get("message"))
-                    self.sd_generate_button.config(text="🖼️ Générer une Image", bg="#333333", fg="white")
+                    self._set_image_button_active(False)
                     return
                 elif res_type == "image_normal_chat":
                     self.append_chat("Système", result.get("message"))
@@ -2038,7 +2063,7 @@ Note : Shift + Entrée pour un saut de ligne."""
                     title = "ERREUR SYSTÈME"
                     if self.ctrl.image_manager.is_active() or self.sd_generate_button.cget("text") == "🎨 Mode Image Actif":
                         title = "ÉCHEC DE LA GÉNÉRATION"
-                        self.sd_generate_button.config(text="🖼️ Générer une Image", bg="#333333", fg="white")
+                        self._set_image_button_active(False)
                         self.ctrl.image_manager.cancel_session()
                     
                     self.show_error_block(title, result.get("message"))
@@ -2093,7 +2118,7 @@ Note : Shift + Entrée pour un saut de ligne."""
                             )
                     elif len(all_blocks) >= 2:
                         # Cadre conteneur pour regrouper tous les changements
-                        container_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1, bd=0, padx=10, pady=10)
+                        container_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.BORDER, highlightthickness=1, bd=0, padx=10, pady=10)
                         
                         pending_list = []
                         btn_apply_all = None
@@ -2119,7 +2144,7 @@ Note : Shift + Entrée pour un saut de ligne."""
                         for idx, (b_type, block) in enumerate(all_blocks):
                             # Séparateur entre les blocs
                             if idx > 0:
-                                separator = tk.Frame(container_frame, height=1, bg="#333333", bd=0)
+                                separator = tk.Frame(container_frame, height=1, bg=neon.BORDER, bd=0)
                                 separator.pack(fill="x", pady=10)
                                 
                             if b_type == "create":
@@ -2154,10 +2179,10 @@ Note : Shift + Entrée pour un saut de ligne."""
                                 )
                                 
                         # Séparateur avant les boutons globaux
-                        separator = tk.Frame(container_frame, height=1, bg="#333333", bd=0)
+                        separator = tk.Frame(container_frame, height=1, bg=neon.BORDER, bd=0)
                         separator.pack(fill="x", pady=10)
                         
-                        global_btn_frame = tk.Frame(container_frame, bg="#1e1e1e")
+                        global_btn_frame = tk.Frame(container_frame, bg=neon.PANEL)
                         global_btn_frame.pack(fill="x", pady=(5, 0))
                         
                         def apply_all():
@@ -2207,17 +2232,15 @@ Note : Shift + Entrée pour un saut de ligne."""
                                     except Exception as ex:
                                         print(f"[GUI ERROR] Échec du rejet global d'un bloc : {ex}")
                                         
-                        btn_apply_all = tk.Button(global_btn_frame, text="✓ Tout appliquer", command=apply_all, bg="#03dac6", fg="black", activebackground="#018786", relief="flat", font=("Arial", 9, "bold"), padx=15, pady=5)
+                        btn_apply_all = neon.Button(global_btn_frame, text="✓ Tout appliquer", command=apply_all, tone="primary")
                         btn_apply_all.pack(side="left", padx=(0, 10))
                         
-                        btn_cancel_all = tk.Button(global_btn_frame, text="✗ Tout rejeter", command=cancel_all, bg="#444444", fg="white", activebackground="#666666", relief="flat", font=("Arial", 9), padx=15, pady=5)
+                        btn_cancel_all = neon.Button(global_btn_frame, text="✗ Tout rejeter", command=cancel_all, tone="red")
                         btn_cancel_all.pack(side="left")
                         
                         # Insertion du conteneur dans le chat_area
                         self.chat_area.config(state='normal')
-                        self.chat_area.insert(tk.END, "\n")
-                        self.chat_area.window_create(tk.END, window=container_frame)
-                        self.chat_area.insert(tk.END, "\n")
+                        self._append_chat_window(container_frame)
                         self.chat_area.config(state='disabled')
                         self.chat_area.yview(tk.END)
                 
@@ -2248,9 +2271,12 @@ Note : Shift + Entrée pour un saut de ligne."""
                 self.root.after(0, handle_timeout)
             else:
                 print(f"[GUI ERROR] Crash dans le traitement de l'IA : {e}")
-                self.root.after(0, lambda: self.show_error_block("ERREUR INTERNE", f"Une erreur s'est produite lors du traitement : {e}"))
-                self.root.after(0, lambda: self.set_input_state(True))
-                self.root.after(0, lambda: self.update_status("Prêt", active=False))
+                def handle_error(detail=str(e)):
+                    self.generating = False
+                    self.set_input_state(True)
+                    self.update_status("Prêt", active=False)
+                    self.show_error_block("ERREUR INTERNE", f"Une erreur s'est produite lors du traitement : {detail}")
+                self.root.after(0, handle_error)
         finally:
             if attachments_to_clean and has_started_ui[0]:
                 for att in attachments_to_clean:
@@ -2259,60 +2285,97 @@ Note : Shift + Entrée pour un saut de ligne."""
                     except Exception as clean_err:
                         print(f"[GUI WARNING] Échec nettoyage pièce jointe : {clean_err}")
 
+    def _start_model_discovery(self):
+        if not self._model_list_pending:
+            self._model_list_pending = True
+            threading.Thread(target=self._detect_models_thread, daemon=True).start()
+            self._schedule_model_poll()
+
     def _detect_models_thread(self):
-        """Thread d'arrière-plan pour détecter les modèles Ollama installés."""
-        models = self.engine.get_installed_models()
-        self.root.after(0, lambda: self._update_model_dropdown(models))
+        """Remet la liste au fil Tkinter, même si sa boucle n’a pas encore démarré."""
+        try:
+            models = self.engine.get_installed_models()
+        except Exception as exc:
+            log_diagnostic(f"[OLLAMA] Détection des modèles impossible : {exc}")
+            models = []
+        self._model_list_results.put(models)
 
     def _update_model_dropdown(self, models):
         """Met à jour le widget OptionMenu avec la liste des modèles trouvés."""
+        self._installed_models = models
         menu = self.model_dropdown["menu"]
         menu.delete(0, "end")
-        
         if not models:
-            self.model_var.set("Ollama indisponible")
-            menu.add_command(label="Ollama indisponible", state="disabled")
-            self.model_dropdown.config(state="disabled")
-            self.append_chat("Système", "⚠️ Service Ollama non détecté ou aucun modèle installé localement. Vérifie qu'Ollama est bien démarré.")
+            menu.add_command(label="Actualiser la liste des modèles", command=self._start_model_discovery)
             return
 
-        self.model_dropdown.config(state="normal")
-        
         for model in models:
             menu.add_command(label=model, command=lambda m=model: self.on_model_selected(m))
-            
-        current_active = self.engine.model
-        
-        # Recherche d'une correspondance intelligente (ex: "llama3" correspond à "llama3:latest")
-        matched_model = None
-        if current_active in models:
-            matched_model = current_active
-        else:
-            # Recherche d'un modèle de base identique (sans le tag après les deux-points)
-            for m in models:
-                if m.split(':')[0] == current_active.split(':')[0]:
-                    matched_model = m
-                    break
-        
-        if matched_model:
-            self.model_var.set(matched_model)
-            # On synchronise le nom exact du modèle avec tags dans l'application
-            self.engine.model = matched_model
-            self.router.model = matched_model
-        else:
-            if models:
-                fallback_model = models[0]
-                self.model_var.set(fallback_model)
-                self.on_model_selected(fallback_model)
-                self.append_chat("Système", f"Modèle '{current_active}' non trouvé localement. Repli sur : {fallback_model}")
+
+        if self._allow_model_fallback:
+            self._allow_model_fallback = False
+            current = self.engine.model
+            state = self.model_loading.state
+            if current.casefold() not in {model.casefold() for model in models} and state.phase not in ("ready", "remote"):
+                base = current.rsplit(":", 1)[0].casefold()
+                fallback = next((model for model in models if model.rsplit(":", 1)[0].casefold() == base), models[0])
+                self._select_model(fallback)
+                self.append_chat("Système", f"Modèle '{current}' non trouvé localement. Repli sur : {fallback}")
 
     def on_model_selected(self, model_name):
         """Callback appelé lors de la sélection d'un modèle."""
+        if not self.generating:
+            self._select_model(model_name)
+
+    def _select_model(self, model_name):
+        self._allow_model_fallback = False
+        if self.live_voice_session is not None and self.engine.model != model_name:
+            self.live_voice_session.interrupt()
         self.model_var.set(model_name)
         self.engine.model = model_name
         self.router.model = model_name
-        self.settings.set_setting("selected_model", model_name)
-        print(f"[SETTINGS] Modèle configuré à chaud : {model_name}")
+        self._request_model_load(model_name)
+        if self.settings.get_setting("selected_model") != model_name:
+            self.settings.set_setting("selected_model", model_name)
+
+    def _request_model_load(self, model_name):
+        context_size = self.settings.get_setting("model_context_size", DEFAULT_MODEL_CONTEXT_SIZE)
+        self.model_loading.select(model_name, context_size)
+        self._render_status()
+        self._schedule_model_poll()
+
+    def _retry_model_loading(self):
+        self._request_model_load(self.engine.model)
+        if not self._installed_models:
+            self._start_model_discovery()
+
+    def _schedule_model_poll(self):
+        if self._model_poll_job is None:
+            self._model_poll_job = self.root.after(40, self._poll_model_loading)
+
+    def _poll_model_loading(self):
+        self._model_poll_job = None
+        if self._model_list_pending:
+            try:
+                models = self._model_list_results.get_nowait()
+            except Empty:
+                pass
+            else:
+                self._model_list_pending = False
+                self._update_model_dropdown(models)
+        state = self.model_loading.state
+        if state != self._last_model_state:
+            self._last_model_state = state
+            self._render_status()
+            if state.phase in ("ready", "remote") and storage.writable:
+                self.ctrl.conversation.resume_learning()
+        if self._send_when_model_ready and state.phase in ("ready", "remote", "failed"):
+            self._send_when_model_ready = False
+            self.set_input_state(True)
+            if state.phase in ("ready", "remote"):
+                self.root.after(0, self.send_message)
+        if self._model_list_pending or state.phase == "loading":
+            self._schedule_model_poll()
 
     def show_diff_block(self, file_path, block_type, search_content="", replace_content="", create_content="", invalid=False, error_message="", parent_frame=None, pending_list=None, on_state_change=None, change_id=None):
         """
@@ -2324,7 +2387,7 @@ Note : Shift + Entrée pour un saut de ligne."""
             self.chat_area.config(state='normal')
             
         # Création du cadre du diff
-        diff_frame = tk.Frame(parent_frame if parent_frame else self.chat_area, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1, bd=0, padx=15, pady=15)
+        diff_frame = tk.Frame(parent_frame if parent_frame else self.chat_area, bg=neon.PANEL, highlightbackground=neon.BORDER, highlightthickness=1, bd=0, padx=15, pady=15)
         if not parent_frame:
             diff_frame.pack(fill="x", pady=10)
         else:
@@ -2332,11 +2395,11 @@ Note : Shift + Entrée pour un saut de ligne."""
             
         # Titre du bloc
         title_text = f"📂 CRÉATION DE FICHIER : {file_path}" if block_type == "create" else f"📂 MODIFICATION DE FICHIER : {file_path}"
-        title_label = tk.Label(diff_frame, text=title_text, bg="#1e1e1e", fg="#bb86fc", font=("Arial", 10, "bold"), anchor="w")
+        title_label = tk.Label(diff_frame, text=title_text, bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 10, "bold"), anchor="w")
         title_label.pack(fill="x", pady=(0, 10))
         
         # Affichage du contenu
-        text_frame = tk.Frame(diff_frame, bg="#2a2a2a", bd=0)
+        text_frame = tk.Frame(diff_frame, bg=neon.FIELD, bd=0)
         text_frame.pack(fill="both", expand=True, pady=(0, 10))
         
         # Calcul de la hauteur exacte pour éviter un scrollbar inutile
@@ -2344,12 +2407,12 @@ Note : Shift + Entrée pour un saut de ligne."""
         height_val = min(15, max(3, num_lines))
         
         # Zone de texte
-        text_area = tk.Text(text_frame, wrap="none", height=height_val, bg="#2d2d2d", fg="#e0e0e0", insertbackground="white", relief="flat", bd=0, font=("Consolas", 10))
+        text_area = tk.Text(text_frame, wrap="none", height=height_val, bg=neon.FIELD, fg=neon.TEXT, insertbackground=neon.TEXT, relief="flat", bd=0, font=(neon.MONO, 10))
         text_area.pack(fill="both", expand=True)
         
         text_area.tag_config("minus", background="#4a1515", foreground="#ff8080")
-        text_area.tag_config("plus", background="#154a15", foreground="#80ff80")
-        text_area.tag_config("info", foreground="#888888")
+        text_area.tag_config("plus", background="#154a15", foreground=neon.GREEN)
+        text_area.tag_config("info", foreground=neon.MUTED)
         
         if block_type == "create":
             for line in create_content.splitlines():
@@ -2364,7 +2427,7 @@ Note : Shift + Entrée pour un saut de ligne."""
         text_area.config(state="disabled")
             
         # Cadre des boutons
-        btn_frame = tk.Frame(diff_frame, bg="#1e1e1e")
+        btn_frame = tk.Frame(diff_frame, bg=neon.PANEL)
         btn_frame.pack(fill="x")
         
         btn_apply = None
@@ -2374,44 +2437,44 @@ Note : Shift + Entrée pour un saut de ligne."""
         block_state = {"status": "invalid" if invalid else "pending"}
         
         # Label d'erreur dynamique (affiché initialement si invalide, mis à jour si échec d'application)
-        error_status_label = tk.Label(btn_frame, text=f"⚠ {error_message}" if invalid else "", bg="#1e1e1e", fg="#ff5555", font=("Arial", 9, "bold"), wraplength=500, justify="left", anchor="w")
+        error_status_label = tk.Label(btn_frame, text=f"⚠ {error_message}" if invalid else "", bg=neon.PANEL, fg=neon.RED, font=(neon.FONT, 9, "bold"), wraplength=500, justify="left", anchor="w")
         if invalid:
             error_status_label.pack(fill="x", pady=(0, 5))
             
         # Label de statut visuel (ex: Appliqué, Annulé, Échoué)
-        status_label = tk.Label(btn_frame, text="", bg="#1e1e1e", font=("Arial", 9, "bold"))
+        status_label = tk.Label(btn_frame, text="", bg=neon.PANEL, font=(neon.FONT, 9, "bold"))
         status_label.pack(side="left", padx=10)
         
         def update_ui_for_status():
             status = block_state["status"]
             if status == "applied":
-                status_label.config(text="✓ Appliqué", fg="#80ff80")
+                status_label.config(text="✓ Appliqué", fg=neon.GREEN)
                 if btn_apply and btn_apply.winfo_exists():
-                    btn_apply.config(text=f"✓ {action_title}", command=on_apply, state="disabled", bg="#03dac6", fg="black")
+                    btn_apply.config(text=f"✓ {action_title}", command=on_apply, state="disabled")
                 if btn_cancel and btn_cancel.winfo_exists():
                     btn_cancel.config(state="disabled")
             elif status == "cancelled":
-                status_label.config(text="✗ Annulé", fg="#888888")
+                status_label.config(text="✗ Annulé", fg=neon.MUTED)
                 if btn_apply and btn_apply.winfo_exists():
-                    btn_apply.config(text=f"✓ {action_title}", command=on_apply, state="disabled", bg="#03dac6", fg="black")
+                    btn_apply.config(text=f"✓ {action_title}", command=on_apply, state="disabled")
                 if btn_cancel and btn_cancel.winfo_exists():
                     btn_cancel.config(state="disabled")
             elif status == "failed":
-                status_label.config(text="⚠ Échoué", fg="#ff5555")
+                status_label.config(text="⚠ Échoué", fg=neon.RED)
                 if btn_apply and btn_apply.winfo_exists():
-                    btn_apply.config(text="🔄 Réessayer", command=on_retry, state="normal", bg="#4a90e2", fg="white")
+                    btn_apply.config(text="Réessayer", command=on_retry, state="normal")
                 if btn_cancel and btn_cancel.winfo_exists():
                     btn_cancel.config(state="normal")
             elif status in ("apply_pending", "retry_pending"):
-                status_label.config(text="🔄 Analyse en cours...", fg="#4a90e2")
+                status_label.config(text="🔄 Analyse en cours...", fg=neon.BLUE)
                 if btn_apply and btn_apply.winfo_exists():
                     btn_apply.config(state="disabled")
                 if btn_cancel and btn_cancel.winfo_exists():
                     btn_cancel.config(state="disabled")
             elif status == "invalid":
-                status_label.config(text="⚠ Invalide", fg="#ff5555")
+                status_label.config(text="⚠ Invalide", fg=neon.RED)
             else:
-                status_label.config(text="", fg="#e0e0e0")
+                status_label.config(text="", fg=neon.TEXT)
         
         # Actions de modification asynchrones (Phase 3)
         def apply_block_sync(is_retry=False):
@@ -2496,13 +2559,13 @@ Note : Shift + Entrée pour un saut de ligne."""
         action_title = "Créer le fichier" if block_type == "create" else "Appliquer"
         
         if invalid:
-            btn_cancel = tk.Button(btn_frame, text="✗ Ignorer", command=on_cancel, bg="#444444", fg="white", activebackground="#666666", relief="flat", font=("Arial", 9), padx=15, pady=5)
+            btn_cancel = neon.Button(btn_frame, text="✗ Ignorer", command=on_cancel, tone="red")
             btn_cancel.pack(side="left")
         else:
-            btn_apply = tk.Button(btn_frame, text=f"✓ {action_title}", command=on_apply, bg="#03dac6", fg="black", activebackground="#018786", relief="flat", font=("Arial", 9, "bold"), padx=15, pady=5)
+            btn_apply = neon.Button(btn_frame, text=f"✓ {action_title}", command=on_apply, tone="primary")
             btn_apply.pack(side="left", padx=(0, 10))
             
-            btn_cancel = tk.Button(btn_frame, text="✗ Annuler", command=on_cancel, bg="#444444", fg="white", activebackground="#666666", relief="flat", font=("Arial", 9), padx=15, pady=5)
+            btn_cancel = neon.Button(btn_frame, text="✗ Annuler", command=on_cancel, tone="red")
             btn_cancel.pack(side="left")
             
         # Initialiser l'état de l'UI
@@ -2522,9 +2585,7 @@ Note : Shift + Entrée pour un saut de ligne."""
             diff_frame.pack(fill="x", pady=5)
         else:
             # Insertion en tant que fenêtre en ligne dans la chat_area
-            self.chat_area.insert(tk.END, "\n")
-            self.chat_area.window_create(tk.END, window=diff_frame)
-            self.chat_area.insert(tk.END, "\n")
+            self._append_chat_window(diff_frame)
             
             self.chat_area.config(state='disabled')
             self.chat_area.yview(tk.END)
@@ -2540,22 +2601,22 @@ Note : Shift + Entrée pour un saut de ligne."""
         
         # Création du cadre principal de la Commande
         if parent_frame:
-            cmd_frame = tk.Frame(parent_frame, bg="#1e1e1e", bd=0, padx=5, pady=5)
+            cmd_frame = tk.Frame(parent_frame, bg=neon.PANEL, bd=0, padx=5, pady=5)
         else:
-            cmd_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1, bd=0, padx=10, pady=10)
+            cmd_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.BORDER, highlightthickness=1, bd=0, padx=10, pady=10)
         
         title_text = "🖥️ COMMANDE SYSTÈME PROPOSÉE"
-        title = tk.Label(cmd_frame, text=title_text, bg="#1e1e1e", fg="#bb86fc", font=("Arial", 10, "bold"), anchor="w")
+        title = tk.Label(cmd_frame, text=title_text, bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 10, "bold"), anchor="w")
         title.pack(fill="x", pady=(0, 5))
         
         # Zone de texte montrant la commande
-        cmd_text = tk.Text(cmd_frame, wrap=tk.WORD, font=("Consolas", 10), bg="#2d2d2d", fg="#e0e0e0", bd=0, height=2, width=70)
+        cmd_text = tk.Text(cmd_frame, wrap=tk.WORD, font=(neon.MONO, 10), bg=neon.FIELD, fg=neon.TEXT, bd=0, height=2, width=70)
         cmd_text.insert(tk.END, command)
         cmd_text.config(state="disabled")
         cmd_text.pack(fill="x", pady=5)
         
         # Cadre pour les boutons d'approbation
-        btn_frame = tk.Frame(cmd_frame, bg="#1e1e1e")
+        btn_frame = tk.Frame(cmd_frame, bg=neon.PANEL)
         btn_frame.pack(fill="x", pady=(5, 0))
         
         # Variables de boutons
@@ -2564,17 +2625,17 @@ Note : Shift + Entrée pour un saut de ligne."""
         block_state = {"status": "invalid" if invalid else "pending"}
         
         # Label d'erreur si la commande est interdite ou le dossier de travail absent
-        error_status_label = tk.Label(btn_frame, text=f"⚠ {error_message}" if invalid else "", bg="#1e1e1e", fg="#ff5555", font=("Arial", 9, "bold"), wraplength=500, justify="left", anchor="w")
+        error_status_label = tk.Label(btn_frame, text=f"⚠ {error_message}" if invalid else "", bg=neon.PANEL, fg=neon.RED, font=(neon.FONT, 9, "bold"), wraplength=500, justify="left", anchor="w")
         if invalid:
             error_status_label.pack(fill="x", pady=(0, 5))
             
         # Label de statut visuel (ex: Refusé, En cours..., Terminé (code 0))
-        status_label = tk.Label(btn_frame, text="", bg="#1e1e1e", font=("Arial", 9, "bold"))
+        status_label = tk.Label(btn_frame, text="", bg=neon.PANEL, font=(neon.FONT, 9, "bold"))
         status_label.pack(side="left", padx=10)
 
         # Console de sortie (affichée seulement lors de l'exécution)
-        console_frame = tk.Frame(cmd_frame, bg="#1e1e1e")
-        console_text = scrolledtext.ScrolledText(console_frame, wrap=tk.WORD, font=("Consolas", 9), bg="#181818", fg="#80ff80", bd=0, height=6, width=70)
+        console_frame = tk.Frame(cmd_frame, bg=neon.PANEL)
+        console_text = scrolledtext.ScrolledText(console_frame, wrap=tk.WORD, font=(neon.MONO, 9), bg=neon.FIELD, fg=neon.GREEN, bd=0, height=6, width=70)
         console_text.config(state="disabled")
         
         btn_stop = None
@@ -2583,7 +2644,7 @@ Note : Shift + Entrée pour un saut de ligne."""
         def update_ui_for_status():
             status = block_state["status"]
             if status == "running":
-                status_label.config(text="● En cours...", fg="#03dac6")
+                status_label.config(text="● En cours...", fg=neon.BLUE)
                 if btn_run and btn_run.winfo_exists():
                     btn_run.pack_forget()
                 if btn_refuse and btn_refuse.winfo_exists():
@@ -2593,18 +2654,18 @@ Note : Shift + Entrée pour un saut de ligne."""
                 # Afficher le bouton Arrêter
                 nonlocal btn_stop
                 if not btn_stop:
-                    btn_stop = tk.Button(btn_frame, text="⏹ Arrêter", command=on_stop, bg="#cf6679", fg="black", activebackground="#b00020", relief="flat", font=("Arial", 9, "bold"), padx=15, pady=5)
+                    btn_stop = neon.Button(btn_frame, text="⏹ Arrêter", command=on_stop, tone="red")
                     btn_stop.pack(side="right", padx=5)
             elif status == "finished":
                 pass
             elif status == "cancelled":
-                status_label.config(text="✗ Refusée", fg="#888888")
+                status_label.config(text="✗ Refusée", fg=neon.MUTED)
                 if btn_run and btn_run.winfo_exists():
                     btn_run.config(state="disabled")
                 if btn_refuse and btn_refuse.winfo_exists():
                     btn_refuse.config(state="disabled")
             elif status == "invalid":
-                status_label.config(text="⚠ Bloquée (Sécurité)", fg="#ff5555")
+                status_label.config(text="⚠ Bloquée (Sécurité)", fg=neon.RED)
                 if btn_run and btn_run.winfo_exists():
                     btn_run.pack_forget()
                 if btn_refuse and btn_refuse.winfo_exists():
@@ -2648,11 +2709,11 @@ Note : Shift + Entrée pour un saut de ligne."""
                         self.append_chat("Système", f"Commande arrêtée par l'utilisateur.")
                     elif return_code == 0:
                         block_state["status"] = "finished"
-                        status_label.config(text="✓ Succès", fg="#80ff80")
+                        status_label.config(text="✓ Succès", fg=neon.GREEN)
                         self.append_chat("Système", f"Commande exécutée avec succès (code 0).")
                     else:
                         block_state["status"] = "finished"
-                        status_label.config(text=f"✗ Échec (code {return_code})", fg="#ff5555")
+                        status_label.config(text=f"✗ Échec (code {return_code})", fg=neon.RED)
                         self.append_chat("Système", f"La commande a échoué (code {return_code}).")
 
                     if btn_stop and btn_stop.winfo_exists():
@@ -2686,13 +2747,13 @@ Note : Shift + Entrée pour un saut de ligne."""
 
         # Configurer les boutons
         if invalid:
-            btn_refuse = tk.Button(btn_frame, text="✗ Ignorer", command=on_refuse, bg="#444444", fg="white", activebackground="#666666", relief="flat", font=("Arial", 9), padx=15, pady=5)
+            btn_refuse = neon.Button(btn_frame, text="✗ Ignorer", command=on_refuse, tone="red")
             btn_refuse.pack(side="left")
         else:
-            btn_run = tk.Button(btn_frame, text="✓ Exécuter", command=on_run, bg="#03dac6", fg="black", activebackground="#018786", relief="flat", font=("Arial", 9, "bold"), padx=15, pady=5)
+            btn_run = neon.Button(btn_frame, text="✓ Exécuter", command=on_run, tone="primary")
             btn_run.pack(side="left", padx=(0, 10))
             
-            btn_refuse = tk.Button(btn_frame, text="✗ Refuser", command=on_refuse, bg="#444444", fg="white", activebackground="#666666", relief="flat", font=("Arial", 9), padx=15, pady=5)
+            btn_refuse = neon.Button(btn_frame, text="✗ Refuser", command=on_refuse, tone="red")
             btn_refuse.pack(side="left")
 
         update_ui_for_status()
@@ -2708,9 +2769,7 @@ Note : Shift + Entrée pour un saut de ligne."""
         if parent_frame:
             cmd_frame.pack(fill="x", pady=5)
         else:
-            self.chat_area.insert(tk.END, "\n")
-            self.chat_area.window_create(tk.END, window=cmd_frame)
-            self.chat_area.insert(tk.END, "\n")
+            self._append_chat_window(cmd_frame)
             
             self.chat_area.config(state='disabled')
             self.chat_area.yview(tk.END)
@@ -2754,7 +2813,8 @@ Note : Shift + Entrée pour un saut de ligne."""
         else:
             first_cp = checkpoints[0]
             self.sd_checkpoint_var.set(first_cp)
-            self.ctrl.image_manager.settings.set_selected_checkpoint(first_cp)
+            if not self.moving_data:
+                self.ctrl.image_manager.settings.set_selected_checkpoint(first_cp)
 
     def on_sd_checkpoint_selected(self, checkpoint_name):
         """Callback appelé lors de la sélection d'un checkpoint Stable Diffusion."""
@@ -2765,14 +2825,10 @@ Note : Shift + Entrée pour un saut de ligne."""
     def show_sd_settings_dialog(self):
         """Affiche une boîte de dialogue Tkinter (Toplevel) pour configurer les dossiers Stable Diffusion."""
         dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
         dialog.title("Configuration Stable Diffusion")
-        dialog.geometry("480x450")
-        dialog.configure(bg="#1e1e1e")
+        dialog.configure(bg=neon.PANEL)
         dialog.transient(self.root)
-        dialog.grab_set()
-
-        # Rendre le dialogue centré par rapport à la fenêtre parente
-        dialog.geometry(f"+{self.root.winfo_x() + 50}+{self.root.winfo_y() + 50}")
 
         # Fonction locale de navigation de dossier
         def browse_directory(entry_widget, title):
@@ -2782,61 +2838,53 @@ Note : Shift + Entrée pour un saut de ligne."""
                 entry_widget.insert(0, os.path.normpath(directory))
 
         # Labels et Entrées
-        tk.Label(dialog, text="⚙️ CONFIGURATION STABLE DIFFUSION", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 11, "bold")).pack(pady=(15, 15))
+        tk.Label(dialog, text="Configuration Stable Diffusion", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 11, "bold")).pack(pady=(15, 15))
 
         # URL API
-        tk.Label(dialog, text="URL API de Stable Diffusion (ex: http://127.0.0.1:7860) :", bg="#1e1e1e", fg="#e0e0e0", anchor="w").pack(fill="x", padx=20)
-        api_entry = tk.Entry(dialog, bg="#333333", fg="white", insertbackground="white", relief="flat", bd=5)
+        tk.Label(dialog, text="URL API de Stable Diffusion (ex: http://127.0.0.1:7860) :", bg=neon.PANEL, fg=neon.TEXT, anchor="w").pack(fill="x", padx=20)
+        api_entry = tk.Entry(dialog, bg=neon.FIELD, fg=neon.TEXT, insertbackground=neon.TEXT, relief="flat", bd=5)
         api_entry.pack(fill="x", padx=20, pady=(5, 10))
         api_entry.insert(0, self.ctrl.image_manager.settings.api_url)
 
         # Dossier Installation
-        tk.Label(dialog, text="Dossier d'installation Stable Diffusion (optionnel) :", bg="#1e1e1e", fg="#e0e0e0", anchor="w").pack(fill="x", padx=20)
-        install_frame = tk.Frame(dialog, bg="#1e1e1e")
+        tk.Label(dialog, text="Dossier d'installation Stable Diffusion (optionnel) :", bg=neon.PANEL, fg=neon.TEXT, anchor="w").pack(fill="x", padx=20)
+        install_frame = tk.Frame(dialog, bg=neon.PANEL)
         install_frame.pack(fill="x", padx=20, pady=(5, 10))
-        install_entry = tk.Entry(install_frame, bg="#333333", fg="white", insertbackground="white", relief="flat", bd=5)
+        install_entry = tk.Entry(install_frame, bg=neon.FIELD, fg=neon.TEXT, insertbackground=neon.TEXT, relief="flat", bd=5)
         install_entry.pack(side="left", fill="x", expand=True)
-        install_btn = tk.Button(install_frame, text="📁", command=lambda: browse_directory(install_entry, "Sélectionner le dossier d'installation"), bg="#3c3c3c", fg="white", activebackground="#555555", relief="flat", padx=8)
+        install_btn = neon.Button(install_frame, icon="folder", compact=True, command=lambda: browse_directory(install_entry, "Sélectionner le dossier d'installation"), tone="blue")
         install_btn.pack(side="right", padx=(5, 0))
         install_entry.insert(0, self.ctrl.image_manager.settings.install_dir)
 
         # Dossier Checkpoints
-        tk.Label(dialog, text="Dossier des checkpoints Stable Diffusion (optionnel) :", bg="#1e1e1e", fg="#e0e0e0", anchor="w").pack(fill="x", padx=20)
-        checkpoints_frame = tk.Frame(dialog, bg="#1e1e1e")
+        tk.Label(dialog, text="Dossier des checkpoints Stable Diffusion (optionnel) :", bg=neon.PANEL, fg=neon.TEXT, anchor="w").pack(fill="x", padx=20)
+        checkpoints_frame = tk.Frame(dialog, bg=neon.PANEL)
         checkpoints_frame.pack(fill="x", padx=20, pady=(5, 10))
-        checkpoints_entry = tk.Entry(checkpoints_frame, bg="#333333", fg="white", insertbackground="white", relief="flat", bd=5)
+        checkpoints_entry = tk.Entry(checkpoints_frame, bg=neon.FIELD, fg=neon.TEXT, insertbackground=neon.TEXT, relief="flat", bd=5)
         checkpoints_entry.pack(side="left", fill="x", expand=True)
-        checkpoints_btn = tk.Button(checkpoints_frame, text="📁", command=lambda: browse_directory(checkpoints_entry, "Sélectionner le dossier des checkpoints"), bg="#3c3c3c", fg="white", activebackground="#555555", relief="flat", padx=8)
+        checkpoints_btn = neon.Button(checkpoints_frame, icon="folder", compact=True, command=lambda: browse_directory(checkpoints_entry, "Sélectionner le dossier des checkpoints"), tone="blue")
         checkpoints_btn.pack(side="right", padx=(5, 0))
         checkpoints_entry.insert(0, self.ctrl.image_manager.settings.checkpoints_dir)
 
-        # Dossier d'enregistrement des images générées
-        tk.Label(dialog, text="Dossier d'enregistrement des images générées (optionnel) :", bg="#1e1e1e", fg="#e0e0e0", anchor="w").pack(fill="x", padx=20)
-        output_frame = tk.Frame(dialog, bg="#1e1e1e")
-        output_frame.pack(fill="x", padx=20, pady=(5, 10))
-        output_entry = tk.Entry(output_frame, bg="#333333", fg="white", insertbackground="white", relief="flat", bd=5)
-        output_entry.pack(side="left", fill="x", expand=True)
-        output_btn = tk.Button(output_frame, text="📁", command=lambda: browse_directory(output_entry, "Sélectionner le dossier d'enregistrement des images"), bg="#3c3c3c", fg="white", activebackground="#555555", relief="flat", padx=8)
-        output_btn.pack(side="right", padx=(5, 0))
-        output_entry.insert(0, self.ctrl.image_manager.settings.output_dir)
+        tk.Label(
+            dialog, text=f"Images générées\n{self.ctrl.image_manager.settings.output_dir}",
+            bg=neon.PANEL, fg=neon.TEXT, anchor="w", justify="left", wraplength=440,
+        ).pack(fill="x", padx=20, pady=(0, 10))
 
         # Boutons Sauvegarder et Fermer
-        btn_frame = tk.Frame(dialog, bg="#1e1e1e")
-        btn_frame.pack(fill="x", padx=20, pady=(15, 0))
+        btn_frame = tk.Frame(dialog, bg=neon.PANEL)
+        btn_frame.pack(fill="x", padx=20, pady=(14, 16))
 
         def save():
             self.ctrl.image_manager.settings.set_api_url(api_entry.get())
             self.ctrl.image_manager.settings.set_install_dir(install_entry.get())
             self.ctrl.image_manager.settings.set_checkpoints_dir(checkpoints_entry.get())
-            self.ctrl.image_manager.settings.set_output_dir(output_entry.get())
             
             # Recalculer l'affichage dans le formulaire
             install_entry.delete(0, tk.END)
             install_entry.insert(0, self.ctrl.image_manager.settings.install_dir)
             checkpoints_entry.delete(0, tk.END)
             checkpoints_entry.insert(0, self.ctrl.image_manager.settings.checkpoints_dir)
-            output_entry.delete(0, tk.END)
-            output_entry.insert(0, self.ctrl.image_manager.settings.output_dir)
             
             # Relancer le scan des checkpoints dans un thread
             threading.Thread(target=self._detect_sd_checkpoints_thread, daemon=True).start()
@@ -2844,43 +2892,161 @@ Note : Shift + Entrée pour un saut de ligne."""
             messagebox.showinfo("Succès", "Configuration sauvegardée avec succès !", parent=dialog)
             dialog.destroy()
 
-        save_btn = tk.Button(btn_frame, text="✓ Enregistrer", command=save, bg="#03dac6", fg="black", activebackground="#018786", relief="flat", padx=15, pady=5)
+        save_btn = neon.Button(btn_frame, text="✓ Enregistrer", command=save, tone="primary")
         save_btn.pack(side="left")
 
-        cancel_btn = tk.Button(btn_frame, text="Annuler", command=dialog.destroy, bg="#444444", fg="white", activebackground="#666666", relief="flat", padx=15, pady=5)
+        cancel_btn = neon.Button(btn_frame, text="Annuler", command=dialog.destroy, tone="red")
         cancel_btn.pack(side="right")
+        width, height = neon.place_dialog(dialog, self.root, width=496)
+        dialog.minsize(width, height)
+        dialog.deiconify()
+        dialog.grab_set()
+
+    def _personal_data_ready(self):
+        if storage.writable:
+            try:
+                storage.check_available()
+                return True
+            except OSError as exc:
+                messagebox.showerror("Données d’Anna", str(exc), parent=self.root)
+        else:
+            self.show_context_settings_dialog()
+        return False
+
+    def _build_data_settings(self, dialog):
+        panel = tk.Frame(dialog, bg=neon.PANEL)
+        panel.pack(side="top", fill="x", padx=20, pady=(0, 10))
+        tk.Label(
+            panel, text="Données personnelles", bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 10, "bold"),
+        ).pack(anchor="w")
+        status = tk.Label(
+            panel, bg=neon.PANEL, fg=neon.TEXT, justify="left", wraplength=455, anchor="w",
+        )
+        status.pack(fill="x", pady=(3, 6))
+
+        def refresh():
+            if storage.cleanup_pending:
+                status.config(text=f"{storage.root}\nIl reste des fichiers à retirer de l’ancien dossier.")
+                button.config(text="Terminer le nettoyage")
+            elif storage.pending_destination is not None:
+                status.config(text=f"Déplacement à reprendre vers\n{storage.pending_destination}")
+                button.config(text="Reprendre le déplacement")
+            else:
+                info = "Choisis un dossier vide pour déplacer les anciennes données d’Anna."
+                status.config(text=info if storage.legacy_pending else str(storage.root))
+                button.config(text="Déplacer mes données…")
+
+        def change():
+            if self.generating or self.dictation_busy or self.live_voice_session is not None:
+                messagebox.showinfo(
+                    "Déplacer mes données", "Attends la fin de l’activité en cours avant de déplacer tes données.",
+                    parent=dialog,
+                )
+                return
+            target = storage.pending_destination
+            if target is None:
+                start = storage.root.parent if storage.root.parent.is_dir() else storage.control
+                target = filedialog.askdirectory(
+                    parent=dialog, title="Choisir ou créer un dossier vide pour les données d’Anna",
+                    initialdir=str(start), mustexist=True,
+                )
+                if not target:
+                    return
+            self.moving_data = True
+            status.config(text="Déplacement et vérification des données en cours…")
+            button.config(state="disabled")
+            progress = tk.Toplevel(dialog)
+            progress.withdraw()
+            progress.title("Déplacer mes données")
+            progress.transient(dialog)
+            progress.configure(bg=neon.PANEL)
+            progress.protocol("WM_DELETE_WINDOW", lambda: None)
+            tk.Label(
+                progress, text="Anna copie et vérifie les fichiers. Cette étape peut prendre un moment.",
+                bg=neon.PANEL, fg=neon.TEXT, wraplength=320, justify="left",
+            ).pack(padx=20, pady=20)
+            neon.place_dialog(progress, dialog, width=360)
+            progress.deiconify()
+            progress.grab_set()
+            results = Queue()
+
+            def move():
+                try:
+                    storage.move_to(target)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    results.put(str(exc))
+                else:
+                    results.put(None)
+
+            def finished():
+                try:
+                    error = results.get_nowait()
+                except Empty:
+                    self.root.after(80, finished)
+                    return
+                self.moving_data = False
+                if not dialog.winfo_exists():
+                    return
+                progress.destroy()
+                dialog.grab_set()
+                button.config(state="normal")
+                refresh()
+                if error:
+                    messagebox.showerror("Données d’Anna", error, parent=dialog)
+                else:
+                    self.ctrl.conversation.resume_learning()
+                    messagebox.showinfo("Données d’Anna", f"Dossier de données actif\n{storage.root}", parent=dialog)
+
+            threading.Thread(target=move, name="Anna-data-transfer", daemon=False).start()
+            self.root.after(80, finished)
+
+        button = neon.Button(panel, text="Déplacer mes données…", command=change, compact=True, tone="violet")
+        button.pack(anchor="w")
+        refresh()
+        return panel
 
     def show_context_settings_dialog(self):
         """Affiche une boîte de dialogue pour configurer la mémoire et la taille du contexte."""
         dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
         dialog.title("Réglages de l'application")
-        dialog.geometry("450x640")
-        dialog.configure(bg="#1e1e1e")
+        dialog.configure(bg=neon.PANEL)
         dialog.transient(self.root)
-        dialog.grab_set()
-        
-        # Centrer par rapport à la fenêtre parente
-        dialog.geometry(f"+{self.root.winfo_x() + 100}+{self.root.winfo_y() + 100}")
 
         # Titre
-        tk.Label(dialog, text="⚙️ CONFIGURATION DES PARAMÈTRES", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 11, "bold")).pack(pady=(15, 15))
+        header = tk.Frame(dialog, bg=neon.PANEL)
+        header.pack(side="top", fill="x", padx=20, pady=(12, 8))
+        tk.Label(header, text="Réglages de l’application", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 11, "bold")).pack(side="left")
+        data_panel = self._build_data_settings(dialog)
+        neon.Button(
+            header, text="Conversation…", command=lambda: self.show_conversation_settings_dialog(dialog),
+            compact=True, tone="violet",
+        ).pack(side="right")
+
+        # Les actions restent en bas quand le formulaire doit défiler.
+        btn_frame = tk.Frame(dialog, bg=neon.PANEL)
+        btn_frame.pack(side="bottom", fill="x", padx=20, pady=(8, 12))
+        form = ScrollPanel(dialog, background=neon.PANEL)
+        form.pack(fill="both", expand=True)
+        body = form.body
 
         # Slider de taille de contexte
-        tk.Label(dialog, text="Nombre de messages récents envoyés mot à mot (contexte chronologique) :", bg="#1e1e1e", fg="#e0e0e0", anchor="w").pack(fill="x", padx=20)
+        tk.Label(body, text="Nombre de messages récents envoyés mot à mot (contexte chronologique) :", bg=neon.PANEL, fg=neon.TEXT, anchor="w").pack(fill="x", padx=20)
         
         current_size = self.ctrl.settings.get_setting("history_context_size", DEFAULT_HISTORY_CONTEXT_SIZE)
         
         scale = tk.Scale(
-            dialog,
+            body,
             from_=2,
             to=40,
             orient="horizontal",
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            troughcolor="#333333",
-            activebackground="#03dac6",
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            troughcolor=neon.BORDER,
+            activebackground=neon.BLUE,
             highlightthickness=0,
-            bd=0,
+            bd=2,
+            sliderrelief="raised",
             showvalue=True
         )
         scale.pack(fill="x", padx=20, pady=(5, 15))
@@ -2891,14 +3057,14 @@ Note : Shift + Entrée pour un saut de ligne."""
         enable_var = tk.BooleanVar(value=current_enable)
         
         chk = tk.Checkbutton(
-            dialog,
+            body,
             text="Activer la compression sémantique du contexte (Mémoire Roulante)",
             variable=enable_var,
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="white",
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT,
             relief="flat",
             bd=0
         )
@@ -2909,14 +3075,14 @@ Note : Shift + Entrée pour un saut de ligne."""
         auto_ollama_var = tk.BooleanVar(value=current_auto_ollama)
         
         chk_ollama = tk.Checkbutton(
-            dialog,
+            body,
             text="Gérer automatiquement le démarrage/arrêt d'Ollama",
             variable=auto_ollama_var,
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="white",
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT,
             relief="flat",
             bd=0
         )
@@ -2926,7 +3092,7 @@ Note : Shift + Entrée pour un saut de ligne."""
         from config import DEFAULT_MODEL_CONTEXT_SIZE
         current_model_ctx = self.ctrl.settings.get_setting("model_context_size", DEFAULT_MODEL_CONTEXT_SIZE)
         
-        ctx_label = tk.Label(dialog, text="Fenêtre de contexte Ollama active (tokens) :", bg="#1e1e1e", fg="#e0e0e0", anchor="w")
+        ctx_label = tk.Label(body, text="Fenêtre de contexte Ollama active (tokens) :", bg=neon.PANEL, fg=neon.TEXT, anchor="w")
         ctx_label.pack(fill="x", padx=20, pady=(5, 0))
         
         ctx_options = [2048, 4096, 8192, 16384, 32768, 65536]
@@ -2936,13 +3102,11 @@ Note : Shift + Entrée pour un saut de ligne."""
             ctx_options.append(current_model_ctx)
             ctx_options.sort()
             
-        ctx_menu = tk.OptionMenu(dialog, ctx_var, *ctx_options)
-        ctx_menu.configure(bg="#333333", fg="white", activebackground="#444444", activeforeground="white", relief="flat", highlightthickness=0, bd=0)
-        ctx_menu["menu"].configure(bg="#333333", fg="white", activebackground="#03dac6", activeforeground="black")
+        ctx_menu = neon.OptionMenu(body, ctx_var, *ctx_options)
         ctx_menu.pack(anchor="w", padx=20, pady=(5, 15))
 
         # Section STT (Dictée vocale)
-        tk.Label(dialog, text="🎙️ DICTÉE VOCALE (STT) :", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 9, "bold")).pack(anchor="w", padx=20, pady=(5, 5))
+        tk.Label(body, text="Dictée vocale (STT)", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 9, "bold")).pack(anchor="w", padx=20, pady=(5, 5))
         
         current_stt_model = self.ctrl.settings.get_setting("stt_model", "tiny")
         stt_var = tk.StringVar(value=current_stt_model)
@@ -2965,7 +3129,7 @@ Note : Shift + Entrée pour un saut de ligne."""
                         progress_win = tk.Toplevel(dialog)
                         progress_win.title("Téléchargement")
                         progress_win.geometry("320x130")
-                        progress_win.configure(bg="#1e1e1e")
+                        progress_win.configure(bg=neon.PANEL)
                         progress_win.transient(dialog)
                         progress_win.grab_set()
                         progress_win.geometry(f"+{dialog.winfo_x() + 65}+{dialog.winfo_y() + 120}")
@@ -2974,17 +3138,17 @@ Note : Shift + Entrée pour un saut de ligne."""
                         tk.Label(
                             progress_win,
                             text="📥 Téléchargement du modèle de dictée...",
-                            bg="#1e1e1e",
-                            fg="white",
-                            font=("Arial", 10, "bold")
+                            bg=neon.PANEL,
+                            fg=neon.TEXT,
+                            font=(neon.FONT, 10, "bold")
                         ).pack(pady=(25, 10))
                         
                         tk.Label(
                             progress_win,
                             text="Veuillez patienter, cela peut prendre un moment...",
-                            bg="#1e1e1e",
-                            fg="#888888",
-                            font=("Arial", 8, "italic")
+                            bg=neon.PANEL,
+                            fg=neon.MUTED,
+                            font=(neon.FONT, 8, "italic")
                         ).pack(pady=(0, 10))
                         
                         def complete():
@@ -3005,63 +3169,63 @@ Note : Shift + Entrée pour un saut de ligne."""
                         stt_var.set("tiny")
         
         r_tiny = tk.Radiobutton(
-            dialog,
+            body,
             text="Standard (tiny - rapide et léger)",
             variable=stt_var,
             value="tiny",
             command=on_stt_change,
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="white"
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT
         )
         r_tiny.pack(anchor="w", padx=20, pady=(2, 2))
         
         r_small = tk.Radiobutton(
-            dialog,
+            body,
             text="Amélioré (small - plus précis, recommandé pour le Québec)",
             variable=stt_var,
             value="small",
             command=on_stt_change,
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="white"
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT
         )
         r_small.pack(anchor="w", padx=20, pady=(2, 2))
         
         r_medium = tk.Radiobutton(
-            dialog,
+            body,
             text="Très précis (medium - ~1.5 Go, excellent pour le français/Québec)",
             variable=stt_var,
             value="medium",
             command=on_stt_change,
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="white"
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT
         )
         r_medium.pack(anchor="w", padx=20, pady=(2, 2))
         
         r_large = tk.Radiobutton(
-            dialog,
+            body,
             text="Précision maximale (large-v3 - ~3 Go, très lent sur processeur standard)",
             variable=stt_var,
             value="large-v3",
             command=on_stt_change,
-            bg="#1e1e1e",
-            fg="#e0e0e0",
-            selectcolor="#333333",
-            activebackground="#1e1e1e",
-            activeforeground="white"
+            bg=neon.PANEL,
+            fg=neon.TEXT,
+            selectcolor=neon.FIELD,
+            activebackground=neon.PANEL,
+            activeforeground=neon.TEXT
         )
         r_large.pack(anchor="w", padx=20, pady=(2, 15))
 
         # Section TTS (Synthèse vocale)
-        tk.Label(dialog, text="🔊 SYNTHÈSE VOCALE (TTS) :", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 9, "bold")).pack(anchor="w", padx=20, pady=(5, 5))
+        tk.Label(body, text="Synthèse vocale (TTS)", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 9, "bold")).pack(anchor="w", padx=20, pady=(5, 5))
         
         # Obtenir la voix sélectionnée ou par défaut
         current_voice = self.ctrl.settings.get_setting("selected_tts_voice", "fr_FR-upmc-medium")
@@ -3069,23 +3233,23 @@ Note : Shift + Entrée pour un saut de ligne."""
         
         has_tts_deps = self.tts_manager.has_deps if self.tts_manager else False
         
-        tts_frame = tk.Frame(dialog, bg="#1e1e1e")
+        tts_frame = tk.Frame(body, bg=neon.PANEL)
         tts_frame.pack(fill="x", padx=20, pady=(0, 10))
         
         if not has_tts_deps:
-            warn_lbl = tk.Label(tts_frame, text="⚠️ Dépendances de synthèse vocale manquantes.\n(sounddevice, numpy, piper-tts)", bg="#1e1e1e", fg="#ffb74d", justify="left", anchor="w")
+            warn_lbl = tk.Label(tts_frame, text="⚠️ Dépendances de synthèse vocale manquantes.\n(sounddevice, numpy, piper-tts)", bg=neon.PANEL, fg=neon.AMBER, justify="left", anchor="w")
             warn_lbl.pack(anchor="w", pady=(0, 5))
             
             def install_from_dialog():
                 dialog.destroy()
                 self.install_tts_dependencies()
                 
-            inst_btn = tk.Button(tts_frame, text="📥 Installer les dépendances", command=install_from_dialog, bg="#bb86fc", fg="black", activebackground="#c79cfd", relief="flat", padx=10, pady=3)
+            inst_btn = neon.Button(tts_frame, text="Installer les dépendances", command=install_from_dialog, tone="violet")
             inst_btn.pack(anchor="w")
         else:
             voice_options = {voice_id: info["name"] for voice_id, info in self.tts_manager.PIPER_VOICES.items()}
             
-            desc_lbl = tk.Label(tts_frame, text="", bg="#1e1e1e", fg="#888888", font=("Arial", 8, "italic"), justify="left", anchor="w", wraplength=400)
+            desc_lbl = tk.Label(tts_frame, text="", bg=neon.PANEL, fg=neon.MUTED, font=(neon.FONT, 8, "italic"), justify="left", anchor="w", wraplength=400)
             
             def update_tts_desc(*args):
                 vid = tts_var.get()
@@ -3097,9 +3261,7 @@ Note : Shift + Entrée pour un saut de ligne."""
             
             tts_var.trace_add("write", update_tts_desc)
             
-            voice_menu = tk.OptionMenu(tts_frame, tts_var, *voice_options.keys(), command=lambda vid: self.select_voice_from_settings(vid, dialog, tts_var))
-            voice_menu.configure(bg="#333333", fg="white", activebackground="#444444", activeforeground="white", relief="flat", highlightthickness=0, bd=0)
-            voice_menu["menu"].configure(bg="#333333", fg="white", activebackground="#03dac6", activeforeground="black")
+            voice_menu = neon.OptionMenu(tts_frame, tts_var, *voice_options.keys(), command=lambda vid: self.select_voice_from_settings(vid, dialog, tts_var))
             
             # Remplacer les identifiants techniques par les libellés conviviaux
             menu_widget = voice_menu.nametowidget(voice_menu.cget("menu"))
@@ -3115,8 +3277,6 @@ Note : Shift + Entrée pour un saut de ligne."""
             update_tts_desc()
 
         # Boutons Sauvegarder et Fermer
-        btn_frame = tk.Frame(dialog, bg="#1e1e1e")
-        btn_frame.pack(fill="x", padx=20, pady=(10, 0))
 
         def save():
             self.ctrl.settings.set_setting("history_context_size", int(scale.get()))
@@ -3131,7 +3291,8 @@ Note : Shift + Entrée pour un saut de ligne."""
                 self.ctrl.settings.set_setting("stt_model", new_stt_model)
                 if self.stt_manager:
                     # Mettre à jour visuellement le bouton micro de la GUI
-                    self.mic_button.config(text="🔄", state="disabled")
+                    self.mic_button.set_icon("wait")
+                    self.mic_button.config(state="disabled")
                     self.stt_manager.change_model(new_stt_model)
             
             # Gérer le changement de voix TTS
@@ -3146,27 +3307,107 @@ Note : Shift + Entrée pour un saut de ligne."""
             messagebox.showinfo("Succès", "Configuration sauvegardée avec succès !", parent=dialog)
             dialog.destroy()
 
-        save_btn = tk.Button(btn_frame, text="✓ Enregistrer", command=save, bg="#03dac6", fg="black", activebackground="#018786", relief="flat", padx=15, pady=5)
+        save_btn = neon.Button(btn_frame, text="✓ Enregistrer", command=save, tone="primary")
         save_btn.pack(side="left")
 
-        cancel_btn = tk.Button(btn_frame, text="Annuler", command=dialog.destroy, bg="#444444", fg="white", activebackground="#666666", relief="flat", padx=15, pady=5)
+        cancel_btn = neon.Button(btn_frame, text="Annuler", command=dialog.destroy, tone="red")
         cancel_btn.pack(side="right")
+        dialog.update_idletasks()
+        width, height = neon.place_dialog(
+            dialog, self.root, width=max(532, body.winfo_reqwidth() + 14),
+            height=header.winfo_reqheight() + data_panel.winfo_reqheight() + body.winfo_reqheight()
+            + btn_frame.winfo_reqheight() + 54,
+        )
+        dialog.minsize(width, min(340, height))
+        dialog.deiconify()
+        dialog.grab_set()
+
+    def show_conversation_settings_dialog(self, parent):
+        """Présente les réglages du dialogue, du rythme et de l'accès au Web."""
+        settings = self.ctrl.settings
+        preferences = settings.get_conversation_preferences()
+        dialog = tk.Toplevel(parent)
+        dialog.withdraw()
+        dialog.title("Préférences de conversation")
+        dialog.configure(bg=neon.PANEL)
+        dialog.transient(parent)
+
+        tk.Label(
+            dialog, text="Préférence de dialogue (facultative)", bg=neon.PANEL, fg=neon.TEXT,
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(16, 4))
+        style_text = tk.Text(
+            dialog, width=48, height=4, wrap="word", bg=neon.FIELD, fg=neon.TEXT,
+            insertbackground=neon.TEXT, relief="flat", padx=8, pady=7, bd=0,
+            highlightbackground=neon.BORDER, highlightcolor=neon.BLUE, highlightthickness=1,
+        )
+        style_text.insert("1.0", preferences.style)
+        style_text.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+
+        adaptive_pacing = tk.BooleanVar(master=dialog, value=preferences.adaptive_pacing)
+        tk.Checkbutton(
+            dialog, text="Adapter le débit et les pauses en conversation vocale", variable=adaptive_pacing,
+            bg=neon.PANEL, fg=neon.TEXT, selectcolor=neon.FIELD, activebackground=neon.PANEL,
+            activeforeground=neon.TEXT,
+        ).pack(anchor="w", padx=20)
+
+        web_access = tk.BooleanVar(master=dialog, value=preferences.web_access)
+        tk.Checkbutton(
+            dialog, text="Autoriser la recherche et la lecture de pages Web", variable=web_access,
+            bg=neon.PANEL, fg=neon.TEXT, selectcolor=neon.FIELD, activebackground=neon.PANEL,
+            activeforeground=neon.TEXT,
+        ).pack(anchor="w", padx=20)
+
+        def close():
+            dialog.destroy()
+            if parent.winfo_exists():
+                parent.grab_set()
+
+        def save():
+            settings.set_conversation_preferences(ConversationPreferences(
+                style=style_text.get("1.0", "end-1c"),
+                adaptive_pacing=adaptive_pacing.get(),
+                web_access=web_access.get(),
+            ))
+            close()
+
+        buttons = tk.Frame(dialog, bg=neon.PANEL)
+        buttons.pack(fill="x", padx=20, pady=(12, 16))
+        neon.Button(
+            buttons, text="Enregistrer", command=save, tone="primary",
+        ).pack(side="left")
+        neon.Button(
+            buttons, text="Annuler", command=close, tone="red",
+        ).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.bind("<Escape>", lambda _event: close())
+        width, height = neon.place_dialog(dialog, parent, width=470)
+        dialog.minsize(width, height)
+        dialog.deiconify()
+        dialog.grab_set()
+        style_text.focus_set()
+
+    def _set_image_button_active(self, active):
+        self.sd_generate_button.config(text="Mode image actif" if active else "Générer une image")
+        self.sd_generate_button.set_tone("primary" if active else "violet")
 
     def toggle_image_generation_mode(self):
         """Bascule le mode de génération d'image de façon conversationnelle (LLM-First)."""
+        if not self._personal_data_ready():
+            return
         if self.ctrl.image_manager.is_active():
             # 1. Annuler la session dans le contrôleur principal (MVC)
             self.ctrl.image_manager.cancel_session()
             
             # 2. Restaurer l'apparence d'origine du bouton et notifier dans le chat
-            self.sd_generate_button.config(text="🖼️ Générer une Image", bg="#333333", fg="white")
+            self._set_image_button_active(False)
             self.append_chat("Système", "[🎨 MODE IMAGE DÉSACTIVÉ] Retour au mode discussion standard.")
         else:
             # 1. Démarrer la session dans le contrôleur principal (MVC)
             self.ctrl.start_image_session()
             
             # 2. Mettre à jour visuellement le bouton et notifier l'utilisateur dans le chat
-            self.sd_generate_button.config(text="🎨 Mode Image Actif", bg="#bb86fc", fg="black")
+            self._set_image_button_active(True)
             self.append_chat("Système", "[🎨 MODE IMAGE ACTIVÉ] Décrivez l'image que vous souhaitez générer ci-dessous. (ex: 'Un petit chat astronaute'). Réappuyez sur ce bouton pour désactiver le mode.")
 
     def show_image_proposal_block(self, proposal, system_message):
@@ -3174,10 +3415,10 @@ Note : Shift + Entrée pour un saut de ligne."""
         self.chat_area.config(state='normal')
         
         # Cadre principal avec bordure violette
-        card_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#bb86fc", highlightthickness=1, bd=0, padx=15, pady=12)
+        card_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.VIOLET, highlightthickness=1, bd=0, padx=15, pady=12)
         
         # En-tête
-        title = tk.Label(card_frame, text="🎨 PROPOSITION DE PARAMÈTRES IMAGE", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 10, "bold"), anchor="w")
+        title = tk.Label(card_frame, text="🎨 PROPOSITION DE PARAMÈTRES IMAGE", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 10, "bold"), anchor="w")
         title.pack(fill="x", pady=(0, 8))
         
         # Détails des paramètres
@@ -3195,21 +3436,19 @@ Note : Shift + Entrée pour un saut de ligne."""
         ]
         
         for label, val in details:
-            row = tk.Frame(card_frame, bg="#1e1e1e")
+            row = tk.Frame(card_frame, bg=neon.PANEL)
             row.pack(fill="x", pady=2)
-            lbl = tk.Label(row, text=f"• {label} ", bg="#1e1e1e", fg="#03dac6", font=("Arial", 9, "bold"), anchor="w", width=16)
+            lbl = tk.Label(row, text=f"• {label} ", bg=neon.PANEL, fg=neon.BLUE, font=(neon.FONT, 9, "bold"), anchor="w", width=16)
             lbl.pack(side="left")
-            val_lbl = tk.Label(row, text=val, bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 9), anchor="w", justify="left", wraplength=450)
+            val_lbl = tk.Label(row, text=val, bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 9), anchor="w", justify="left", wraplength=450)
             val_lbl.pack(side="left", fill="x", expand=True)
 
         # Message d'instruction
-        msg_lbl = tk.Label(card_frame, text=f"\n💬 {system_message}", bg="#1e1e1e", fg="#a0a0a0", font=("Arial", 9, "italic"), justify="left", wraplength=450)
+        msg_lbl = tk.Label(card_frame, text=f"\n💬 {system_message}", bg=neon.PANEL, fg="#a0a0a0", font=(neon.FONT, 9, "italic"), justify="left", wraplength=450)
         msg_lbl.pack(fill="x", pady=(5, 0))
         
         # Insertion dans le chat
-        self.chat_area.insert(tk.END, "\n")
-        self.chat_area.window_create(tk.END, window=card_frame)
-        self.chat_area.insert(tk.END, "\n")
+        self._append_chat_window(card_frame)
         
         self.chat_area.config(state='disabled')
         self.chat_area.yview(tk.END)
@@ -3223,31 +3462,32 @@ Note : Shift + Entrée pour un saut de ligne."""
         photo = None
         if image_path and os.path.exists(image_path):
             try:
-                img = Image.open(image_path)
-                img.thumbnail((350, 350), Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(img)
+                with Image.open(image_path) as img:
+                    img.thumbnail((350, 350), Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(img)
             except Exception as e:
                 print(f"[GUI ERROR] Erreur lors du rendu de l'image physique : {e}")
 
         # 2. Création de la carte stylisée (bordure violette pour la génération réelle)
-        card_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#bb86fc", highlightthickness=1, bd=0, padx=15, pady=12)
+        card_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.VIOLET, highlightthickness=1, bd=0, padx=15, pady=12)
         
         # En-tête de la carte
-        title = tk.Label(card_frame, text="✨ GÉNÉRATION D'IMAGE RÉELLE TERMINÉE ✨", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 10, "bold"), anchor="w")
+        title = tk.Label(card_frame, text="✨ GÉNÉRATION D'IMAGE RÉELLE TERMINÉE ✨", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 10, "bold"), anchor="w")
         title.pack(fill="x", pady=(0, 8))
         
         # 3. Widget d'affichage de l'image (avec sauvegarde de la référence Tkinter)
         if photo:
-            img_label = tk.Label(card_frame, image=photo, bg="#1e1e1e", cursor="hand2")
+            img_label = tk.Label(card_frame, image=photo, bg=neon.PANEL, cursor="hand2")
             img_label.pack(pady=10)
-            img_label.bind("<Button-1>", lambda event, path=image_path: self.open_image_directory(path))
+            filename = os.path.basename(image_path)
+            img_label.bind("<Button-1>", lambda event: self.open_image_directory(storage.path(f"{OUTPUT_IMAGES}/{filename}")))
             card_frame.photo = photo  # Prévention stricte du garbage collection
         else:
-            err_label = tk.Label(card_frame, text="⚠️ Impossible d'afficher l'image physique.", bg="#1e1e1e", fg="#cf6679", font=("Arial", 10, "italic"))
+            err_label = tk.Label(card_frame, text="⚠️ Impossible d'afficher l'image physique.", bg=neon.PANEL, fg=neon.RED, font=(neon.FONT, 10, "italic"))
             err_label.pack(pady=10)
 
         # 4. Panneau des métadonnées de génération (Seed, Checkpoint, Sampler, etc.)
-        details_frame = tk.Frame(card_frame, bg="#1e1e1e")
+        details_frame = tk.Frame(card_frame, bg=neon.PANEL)
         details_frame.pack(fill="x", pady=(5, 0))
         
         params = result_content.get("params", {})
@@ -3260,17 +3500,15 @@ Note : Shift + Entrée pour un saut de ligne."""
         ]
         
         for label, val in details:
-            row = tk.Frame(details_frame, bg="#1e1e1e")
+            row = tk.Frame(details_frame, bg=neon.PANEL)
             row.pack(fill="x", pady=2)
-            lbl = tk.Label(row, text=f"• {label} ", bg="#1e1e1e", fg="#03dac6", font=("Arial", 9, "bold"), anchor="w", width=15)
+            lbl = tk.Label(row, text=f"• {label} ", bg=neon.PANEL, fg=neon.BLUE, font=(neon.FONT, 9, "bold"), anchor="w", width=15)
             lbl.pack(side="left")
-            val_lbl = tk.Label(row, text=val, bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 9), anchor="w", justify="left", wraplength=450)
+            val_lbl = tk.Label(row, text=val, bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 9), anchor="w", justify="left", wraplength=450)
             val_lbl.pack(side="left", fill="x", expand=True)
 
         # 5. Insertion en tant que fenêtre en ligne dans la chat_area
-        self.chat_area.insert(tk.END, "\n")
-        self.chat_area.window_create(tk.END, window=card_frame)
-        self.chat_area.insert(tk.END, "\n")
+        self._append_chat_window(card_frame)
         
         self.chat_area.config(state='disabled')
         self.chat_area.yview(tk.END)
@@ -3301,22 +3539,20 @@ Note : Shift + Entrée pour un saut de ligne."""
         self.chat_area.config(state='normal')
         
         # Conteneur principal (Cadre avec bordure cyan)
-        self.progress_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#03dac6", highlightthickness=1, bd=0, padx=15, pady=10)
+        self.progress_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.BLUE, highlightthickness=1, bd=0, padx=15, pady=10)
         
         # Label de statut/progression
         self.progress_label = tk.Label(
             self.progress_frame, 
             text="🎨 Connexion à Stable Diffusion en cours...", 
-            bg="#1e1e1e", 
-            fg="#03dac6", 
-            font=("Arial", 10, "bold")
+            bg=neon.PANEL,
+            fg=neon.BLUE,
+            font=(neon.FONT, 10, "bold")
         )
         self.progress_label.pack(side="left")
         
         # Insertion en tant que fenêtre en ligne dans la chat_area
-        self.chat_area.insert(tk.END, "\n")
-        self.chat_area.window_create(tk.END, window=self.progress_frame)
-        self.chat_area.insert(tk.END, "\n")
+        self._append_chat_window(self.progress_frame)
         
         self.chat_area.config(state='disabled')
         self.chat_area.yview(tk.END)
@@ -3368,20 +3604,18 @@ Note : Shift + Entrée pour un saut de ligne."""
         self.chat_area.config(state='normal')
         
         # Cadre d'erreur rouge profond Material
-        card_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#cf6679", highlightthickness=1, bd=0, padx=15, pady=12)
+        card_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.RED, highlightthickness=1, bd=0, padx=15, pady=12)
         
         # En-tête de l'erreur
-        header = tk.Label(card_frame, text=f"❌ {title}", bg="#1e1e1e", fg="#cf6679", font=("Arial", 10, "bold"), anchor="w")
+        header = tk.Label(card_frame, text=f"❌ {title}", bg=neon.PANEL, fg=neon.RED, font=(neon.FONT, 10, "bold"), anchor="w")
         header.pack(fill="x", pady=(0, 5))
         
         # Message explicatif de l'erreur
-        msg_lbl = tk.Label(card_frame, text=message, bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 9), anchor="w", justify="left", wraplength=450)
+        msg_lbl = tk.Label(card_frame, text=message, bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 9), anchor="w", justify="left", wraplength=450)
         msg_lbl.pack(fill="x")
         
         # Insertion en ligne
-        self.chat_area.insert(tk.END, "\n")
-        self.chat_area.window_create(tk.END, window=card_frame)
-        self.chat_area.insert(tk.END, "\n")
+        self._append_chat_window(card_frame)
         
         self.chat_area.config(state='disabled')
         self.chat_area.yview(tk.END)
@@ -3391,28 +3625,28 @@ Note : Shift + Entrée pour un saut de ligne."""
         self.chat_area.config(state='normal')
         
         # Cadre principal avec bordure cyan
-        card_frame = tk.Frame(self.chat_area, bg="#1e1e1e", highlightbackground="#03dac6", highlightthickness=1, bd=0, padx=15, pady=12)
+        card_frame = tk.Frame(self.chat_area, bg=neon.PANEL, highlightbackground=neon.BLUE, highlightthickness=1, bd=0, padx=15, pady=12)
         
         # En-tête
-        title = tk.Label(card_frame, text="✨ SIMULATION DE GÉNÉRATION D'IMAGE TERMINÉE ✨", bg="#1e1e1e", fg="#03dac6", font=("Arial", 10, "bold"), anchor="w")
+        title = tk.Label(card_frame, text="✨ SIMULATION DE GÉNÉRATION D'IMAGE TERMINÉE ✨", bg=neon.PANEL, fg=neon.BLUE, font=(neon.FONT, 10, "bold"), anchor="w")
         title.pack(fill="x", pady=(0, 8))
         
         # Canvas simulant l'affichage de l'image
         canvas_width = 300
         canvas_height = 180
-        canvas = tk.Canvas(card_frame, width=canvas_width, height=canvas_height, bg="#2d2d2d", highlightthickness=1, highlightbackground="#333333")
+        canvas = tk.Canvas(card_frame, width=canvas_width, height=canvas_height, bg=neon.FIELD, highlightthickness=1, highlightbackground=neon.BORDER)
         canvas.pack(pady=10)
         
         # On dessine un motif stylisé sur le canvas pour simuler le rendu d'une image
-        canvas.create_rectangle(10, 10, canvas_width-10, canvas_height-10, outline="#bb86fc", width=1, dash=(5, 3))
-        canvas.create_text(canvas_width/2, canvas_height/2 - 15, text="[ IMAGE SIMULÉE ]", fill="#03dac6", font=("Arial", 10, "bold"))
+        canvas.create_rectangle(10, 10, canvas_width-10, canvas_height-10, outline=neon.VIOLET, width=1, dash=(5, 3))
+        canvas.create_text(canvas_width/2, canvas_height/2 - 15, text="[ IMAGE SIMULÉE ]", fill=neon.BLUE, font=(neon.FONT, 10, "bold"))
         prompt_preview = result_content["params"].get("prompt", "")
         if len(prompt_preview) > 35:
             prompt_preview = prompt_preview[:35] + "..."
-        canvas.create_text(canvas_width/2, canvas_height/2 + 15, text=prompt_preview, fill="#888888", font=("Arial", 8, "italic"), width=250)
+        canvas.create_text(canvas_width/2, canvas_height/2 + 15, text=prompt_preview, fill=neon.MUTED, font=(neon.FONT, 8, "italic"), width=250)
 
         # Récapitulatif
-        details_frame = tk.Frame(card_frame, bg="#1e1e1e")
+        details_frame = tk.Frame(card_frame, bg=neon.PANEL)
         details_frame.pack(fill="x", pady=(5, 0))
         
         details = [
@@ -3424,17 +3658,15 @@ Note : Shift + Entrée pour un saut de ligne."""
         ]
         
         for label, val in details:
-            row = tk.Frame(details_frame, bg="#1e1e1e")
+            row = tk.Frame(details_frame, bg=neon.PANEL)
             row.pack(fill="x", pady=2)
-            lbl = tk.Label(row, text=f"• {label} ", bg="#1e1e1e", fg="#bb86fc", font=("Arial", 9, "bold"), anchor="w", width=15)
+            lbl = tk.Label(row, text=f"• {label} ", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 9, "bold"), anchor="w", width=15)
             lbl.pack(side="left")
-            val_lbl = tk.Label(row, text=val, bg="#1e1e1e", fg="#e0e0e0", font=("Arial", 9), anchor="w", justify="left", wraplength=450)
+            val_lbl = tk.Label(row, text=val, bg=neon.PANEL, fg=neon.TEXT, font=(neon.FONT, 9), anchor="w", justify="left", wraplength=450)
             val_lbl.pack(side="left", fill="x", expand=True)
             
         # Insertion dans le chat
-        self.chat_area.insert(tk.END, "\n")
-        self.chat_area.window_create(tk.END, window=card_frame)
-        self.chat_area.insert(tk.END, "\n")
+        self._append_chat_window(card_frame)
         
         self.chat_area.config(state='disabled')
         self.chat_area.yview(tk.END)
@@ -3478,10 +3710,14 @@ Note : Shift + Entrée pour un saut de ligne."""
 
     def on_close(self):
         """Restaure proprement les flux d'origine à la fermeture de la fenêtre."""
+        if self.moving_data:
+            return
         if self.live_voice_session is not None:
             self.close_after_live_voice = True
             self._stop_live_voice()
             return
+        self.ctrl.conversation.close()
+        self.model_loading.close()
         try:
             debug_export_service.restore_terminal_capture()
         except Exception:

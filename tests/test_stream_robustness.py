@@ -6,6 +6,8 @@ from unittest.mock import patch, MagicMock
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ai_engine import AIEngine
 from agent_controller import AgentController
+from config import CONVERSATION_PROMPT, DEFAULT_NAME, SYSTEM_PROMPT_CODE
+from settings_manager import ConversationPreferences, SettingsManager
 
 class TestStreamRobustness(unittest.TestCase):
     def setUp(self):
@@ -41,6 +43,32 @@ class TestStreamRobustness(unittest.TestCase):
         self.assertEqual(response, "Hello world!")
         self.assertEqual(received_chunks, ["Hello", " world", "!"])
         self.assertIn("Envoi au modèle...", received_status)
+
+    @patch('ollama.show', return_value={})
+    @patch('ollama.Client')
+    def test_local_style_preference_applies_to_written_conversation(self, mock_client_class, _show):
+        client = mock_client_class.return_value
+        client.chat.return_value = {"message": {"content": "Bien sûr."}}
+        history = [{"role": "user", "content": "Comment ça va ?"}]
+        style = "Je préfère des réponses brèves et simples."
+        settings = SettingsManager()
+
+        self.assertEqual(settings.get_conversation_preferences(), ConversationPreferences())
+        self.engine.get_response(history)
+        prompt = client.chat.call_args.kwargs["messages"][0]["content"]
+        self.assertIn(CONVERSATION_PROMPT.format(name=DEFAULT_NAME), prompt)
+        self.assertIn("Date et heure locales", prompt)
+        self.assertNotIn("SEARCH/REPLACE", prompt)
+        self.assertNotIn("Préférence personnelle", prompt)
+
+        settings.set_conversation_preferences(ConversationPreferences(style, False))
+        self.assertEqual(SettingsManager().get_conversation_preferences().style, style)
+        self.engine.get_response(history)
+        self.assertIn(style, client.chat.call_args.kwargs["messages"][0]["content"])
+
+        self.engine.system_prompt = SYSTEM_PROMPT_CODE
+        self.engine.get_response(history)
+        self.assertNotIn(style, client.chat.call_args.kwargs["messages"][0]["content"])
 
     @patch('ollama.Client')
     def test_streaming_fallback_on_exception(self, mock_client_class):

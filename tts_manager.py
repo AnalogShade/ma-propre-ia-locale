@@ -226,14 +226,21 @@ class TTSManager:
             return
         self.speak_stream((cleaned_text,), on_start=on_start, on_finish=on_finish)
 
-    def synthesize_pcm(self, text: str, *, voice=None) -> Iterator[tuple["np.ndarray", int]]:
-        """Produit les blocs PCM de Piper pour le flux audio appelant."""
+    def synthesize_pcm(
+        self, text: str, *, voice=None, length_scale: Optional[float] = None,
+    ) -> Iterator[tuple["np.ndarray", int]]:
+        """Produit les blocs PCM de Piper, avec un facteur de durée relatif à la voix."""
         voice = self.voice if voice is None else voice
         if not voice:
             raise RuntimeError("Aucune voix Piper n’est chargée.")
         cleaned_text = self._clean_for_speech(text)
         if cleaned_text:
-            for chunk in voice.synthesize(cleaned_text):
+            options = {}
+            if length_scale is not None:
+                from piper.config import SynthesisConfig
+
+                options["syn_config"] = SynthesisConfig(length_scale=voice.config.length_scale * length_scale)
+            for chunk in voice.synthesize(cleaned_text, **options):
                 yield chunk.audio_int16_array, voice.config.sample_rate
 
     def speak_stream(

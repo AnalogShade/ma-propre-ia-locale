@@ -1,6 +1,7 @@
 import os
 import uuid
 from PIL import Image
+from app_data import storage
 from config import VISION_IMAGE_MAX_SIZE, VISION_IMAGE_JPEG_QUALITY
 
 class Attachment:
@@ -45,7 +46,13 @@ class ImageAttachment(Attachment):
             return os.path.basename(self.file_path)
         return f"Image_presse_papiers_{self.id[:8]}.png"
 
-    def prepare_for_api(self, target_dir: str) -> str:
+    def prepare_for_api(self, target_dir: str = None) -> str:
+        with storage.lock:
+            if target_dir is None:
+                target_dir = storage.path("attachments", write=True)
+            return self._prepare_for_api(target_dir)
+
+    def _prepare_for_api(self, target_dir):
         """
         Sauvegarde temporairement l'image dans target_dir sous forme de fichier JPEG (redimensionné et optimisé)
         pour qu'elle puisse être transmise à l'API Ollama via un chemin absolu.
@@ -85,9 +92,10 @@ class ImageAttachment(Attachment):
         """
         Supprime le fichier temporaire du disque s'il existe.
         """
-        if self.temp_path and os.path.exists(self.temp_path):
-            try:
-                os.remove(self.temp_path)
-            except Exception as e:
-                print(f"[ATTACHMENT WARNING] Impossible de supprimer le fichier temporaire {self.temp_path} : {e}")
-            self.temp_path = None
+        with storage.lock:
+            if self.temp_path and os.path.exists(self.temp_path):
+                try:
+                    os.remove(self.temp_path)
+                except Exception as e:
+                    print(f"[ATTACHMENT WARNING] Impossible de supprimer le fichier temporaire {self.temp_path} : {e}")
+                self.temp_path = None

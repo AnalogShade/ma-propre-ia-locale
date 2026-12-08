@@ -12,36 +12,67 @@ from uuid import uuid4
 
 from ai_engine import AIEngine
 from config import log_diagnostic
+from emotion_manager import detect_emotion
 from memory_manager import MemoryManager
+from settings_manager import SettingsManager
 from stt_manager import STTManager, SpeechConfirmation
 from tts_manager import TTSManager
 
 if TYPE_CHECKING:
     from conversation_memory import ConversationContext, ConversationMemory, MemoryTurn
     from duplex_audio import DuplexAudio
+    from model_loading import ModelLoading
 
 
 _SENTENCE_END = re.compile(r'[.!?…]+[»”"]?(?=\s)|\n')
+_VOICE_MARKER = re.compile(r"\[\[voix\b([^\]\r\n]*)(?:\]\]|$)", re.IGNORECASE)
+_VOICE_VALUES = re.compile(r"\s+(\d{1,3})\s+(\d{1,3})\s*")
+
+
+@dataclass(frozen=True)
+class _SpokenPhrase:
+    text: str
+    length_scale: Optional[float] = None
+    pause_ms: int = 0
 
 
 @dataclass
 class _VoiceReply:
-    phrases: queue.SimpleQueue[Optional[str]] = field(default_factory=queue.SimpleQueue)
+    adaptive_pacing: bool = False
+    phrases: queue.SimpleQueue[Optional[_SpokenPhrase]] = field(default_factory=queue.SimpleQueue)
     cancelled: threading.Event = field(default_factory=threading.Event)
     playback_marks: list[tuple[str, threading.Event]] = field(default_factory=list)
     playback_error: Optional[Exception] = None
     playback_started: bool = False
+    _next_length_scale: Optional[float] = None
+    _next_pause_ms: int = 0
 
     def feed(self, text: str) -> str:
         """Envoie les phrases complètes à Piper et conserve la fin incomplète."""
         while match := _SENTENCE_END.search(text):
-            phrase = text[:match.end()].strip()
-            if phrase:
-                self.phrases.put(phrase)
+            self.queue_phrase(text[:match.end()])
             text = text[match.end():]
         return text
 
-    def playback_texts(self) -> Iterator[str]:
+    def queue_phrase(self, text: str) -> None:
+        """Conserve uniquement le texte à dire et les paramètres de lecture pour la phrase."""
+        if self.adaptive_pacing and (marker := _VOICE_MARKER.search(text)):
+            # Un marqueur seul sur une ligne s'applique à la prochaine phrase.
+            text = _VOICE_MARKER.sub("", text)
+            if (values := _VOICE_VALUES.fullmatch(marker[1])) and marker[0].endswith("]]"):
+                speed = min(115, max(85, int(values[1])))
+                self._next_length_scale = 100 / speed
+                self._next_pause_ms = min(300, int(values[2]))
+            else:
+                self._next_length_scale = None
+                self._next_pause_ms = 0
+
+        if text := text.strip():
+            self.phrases.put(_SpokenPhrase(text, self._next_length_scale, self._next_pause_ms))
+            self._next_length_scale = None
+            self._next_pause_ms = 0
+
+    def playback_phrases(self) -> Iterator[_SpokenPhrase]:
         """Récupère les phrases dans l'ordre, jusqu'à la fin ou à une interruption."""
         while not self.cancelled.is_set():
             phrase = self.phrases.get()
@@ -55,7 +86,7 @@ class LiveVoiceSession:
 
     def __init__(
         self, stt: STTManager, tts: TTSManager, engine: AIEngine, memory: MemoryManager,
-        *, conversation: Optional["ConversationMemory"] = None,
+        *, conversation: Optional["ConversationMemory"] = None, model_loading: Optional["ModelLoading"] = None,
     ):
         self.events: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
         self._stt = stt
@@ -63,6 +94,7 @@ class LiveVoiceSession:
         self._engine = engine
         self._memory = memory
         self._conversation = conversation
+        self._model_loading = model_loading
         self._stopped = threading.Event()
         self._reply_lock = threading.Lock()
         self._reply: Optional[_VoiceReply] = None
@@ -129,10 +161,8 @@ class LiveVoiceSession:
             except ImportError as exc:
                 raise RuntimeError("Installe les dépendances audio du direct avec le lanceur d’Anna.") from exc
 
-            self.events.put(("state", "warming"))
-            asyncio.run(self._run_until_cancelled(
-                self._engine.warm_voice_model(self._engine.model), self._stopped.is_set,
-            ))
+            if self._model_loading is None:
+                asyncio.run(self._warm_selected_model())
             if self._stopped.is_set():
                 return
             if self._stt.is_model_loading:
@@ -144,10 +174,13 @@ class LiveVoiceSession:
                 detail = self._stt.model_load_error or "modèle de transcription introuvable"
                 raise RuntimeError(f"Whisper n’a pas pu démarrer ({detail}).")
 
+            if self._model_loading is not None and not self._model_loading.wait_for_local_model(self._stopped.is_set):
+                return
+            self.events.put(("state", "opening_audio"))
             confirmation = SpeechConfirmation(self._stt.sample_rate)
             if self._stopped.is_set():
                 return
-            with DuplexAudio() as audio:
+            with DuplexAudio(get_volume=lambda: self._tts.volume) as audio:
                 self._diagnose("opened", echo_delay_hint_ms=audio.delay_hint_ms)
                 worker = threading.Thread(target=self._process_utterances, args=(audio,), daemon=True)
                 worker.start()
@@ -163,6 +196,26 @@ class LiveVoiceSession:
                 worker.join()
                 self._diagnose("closed")
             self.events.put(("finished", ""))
+
+    async def _warm_selected_model(self) -> None:
+        reservation = self._conversation.reserve_model() if self._conversation is not None else nullcontext()
+        with reservation:
+            while not self._stopped.is_set():
+                model_name = self._engine.model
+                started = monotonic()
+                self._diagnose("model_load_started", model=model_name)
+                self.events.put(("state", "warming"))
+                try:
+                    loaded = await self._run_until_cancelled(
+                        self._engine.warm_voice_model(model_name),
+                        lambda: self._stopped.is_set() or self._engine.model != model_name,
+                    )
+                except Exception as exc:
+                    self._diagnose("model_load_failed", model=model_name, error=type(exc).__name__)
+                    raise RuntimeError(f"Impossible de charger {model_name}. {exc}") from exc
+                if loaded and self._engine.model == model_name:
+                    self._diagnose("model_loaded", model=model_name, elapsed_ms=round(1000 * (monotonic() - started)))
+                    return
 
     def _capture(self, audio: "DuplexAudio", confirmation: SpeechConfirmation) -> None:
         phrase_buffer = self._stt.create_phrase_buffer(live=True)
@@ -242,6 +295,10 @@ class LiveVoiceSession:
                 if self._stopped.is_set():
                     return
                 if result.text:
+                    if self._model_loading is not None and not self._model_loading.wait_for_local_model(
+                        lambda: self._stopped.is_set() or turn_id != self._turn_id,
+                    ):
+                        continue
                     turn_context = self._conversation.turn(result.text) if self._conversation is not None else nullcontext()
                     with turn_context as turn:
                         if turn is None:
@@ -255,7 +312,8 @@ class LiveVoiceSession:
                 self.stop()
 
     def _respond(self, turn_id: int, audio: "DuplexAudio", turn: Optional["MemoryTurn"] = None) -> None:
-        reply = _VoiceReply()
+        preferences = SettingsManager().get_conversation_preferences()
+        reply = _VoiceReply(adaptive_pacing=preferences.adaptive_pacing)
         with self._reply_lock:
             if self._stopped.is_set() or turn_id != self._turn_id:
                 return
@@ -264,6 +322,8 @@ class LiveVoiceSession:
 
         playback = threading.Thread(target=self._play_reply, args=(reply, audio), daemon=True)
         playback.start()
+        recalled = None
+        generation_finished = False
         try:
             recalled = self._conversation.context_for(turn) if turn is not None and not turn.intent.explicit else None
             context = [
@@ -273,7 +333,14 @@ class LiveVoiceSession:
                 and isinstance(message.get("content"), str)
                 and message["content"].strip()
             ]
+            if recalled is not None:
+                self.events.put(("trace", (
+                    f"[Direct vocal] {turn.model} · Consignes de dialogue · "
+                    f"{len(context)} messages et {len(recalled.retrieved.injected_facts)} souvenirs injectés · "
+                    f"Résumé : {len(recalled.compressed_context)} caractères."
+                )))
             asyncio.run(self._stream_reply(reply, context, turn, recalled))
+            generation_finished = True
         finally:
             reply.phrases.put(None)
             playback.join()
@@ -282,7 +349,10 @@ class LiveVoiceSession:
             played = [text for text, mark in reply.playback_marks if mark.is_set()]
             if played:
                 text = " ".join(played)
-                self._memory.add_message("assistant", text)
+                if recalled is not None and generation_finished and not reply.cancelled.is_set() and reply.playback_error is None:
+                    self._conversation.record_reply(turn, text)
+                else:
+                    self._memory.add_message("assistant", text)
                 self.events.put(("assistant", text))
 
         if reply.playback_error is not None:
@@ -291,24 +361,37 @@ class LiveVoiceSession:
             raise RuntimeError("Ollama n’a fourni aucun texte à lire.")
 
     def _play_reply(self, reply: _VoiceReply, audio: "DuplexAudio") -> None:
-        announced = False
+        previous_emotion = None
+        pause_ms = 0
         try:
-            for text in reply.playback_texts():
+            for phrase in reply.playback_phrases():
+                if pause_ms and not audio.write_pause(pause_ms, reply.cancelled):
+                    return
+                options = {}
+                if phrase.length_scale is not None:
+                    options["length_scale"] = phrase.length_scale
                 has_audio = False
-                for pcm, rate in self._tts.synthesize_pcm(text):
+                for pcm, rate in self._tts.synthesize_pcm(phrase.text, **options):
                     if reply.cancelled.is_set():
                         return
-                    if not announced:
+                    if not has_audio:
+                        emotion = detect_emotion(phrase.text)
                         with self._reply_lock:
-                            if not reply.cancelled.is_set():
+                            if self._stopped.is_set() or reply.cancelled.is_set():
+                                return
+                            if not reply.playback_started:
                                 reply.playback_started = True
                                 self.events.put(("state", "speaking"))
-                        announced = True
-                    if not audio.write(pcm, rate, self._tts.volume, reply.cancelled):
+                            # Une phrase neutre en milieu de réponse conserve l'expression affichée.
+                            if emotion != previous_emotion and (previous_emotion is None or emotion != "neutral"):
+                                self.events.put(("emotion", emotion))
+                                previous_emotion = emotion
+                    if not audio.write(pcm, rate, reply.cancelled):
                         return
                     has_audio = True
                 if has_audio:
-                    reply.playback_marks.append((text, audio.mark_playback(reply.cancelled)))
+                    reply.playback_marks.append((phrase.text, audio.mark_playback(reply.cancelled)))
+                pause_ms = phrase.pause_ms if has_audio else 0
             if reply.playback_marks:
                 last_mark = reply.playback_marks[-1][1]
                 while not reply.cancelled.is_set() and not last_mark.wait(0.02):
@@ -320,44 +403,51 @@ class LiveVoiceSession:
         self, reply: _VoiceReply, context: list[dict[str, str]],
         turn: Optional["MemoryTurn"], recalled: Optional["ConversationContext"],
     ) -> None:
+        model_name = turn.model if turn is not None else self._engine.model
+
         async def generate() -> None:
             if turn is not None and turn.intent.explicit:
                 text = await self._conversation.explicit_reply(turn)
                 if not reply.cancelled.is_set():
-                    reply.phrases.put(text)
+                    reply.phrases.put(_SpokenPhrase(text))
                 return
             pending = ""
+            options = {"adaptive_pacing": True} if reply.adaptive_pacing else {}
             if recalled is None:
                 assistant_name = self._memory.assistant_profile.get("nom", "Anna")
-                stream = self._engine.stream_voice_response(context, assistant_name, self._engine.model)
             else:
-                stream = self._engine.stream_voice_response(
-                    context, recalled.assistant_name, turn.model, memory_prompt=recalled.voice_prompt(),
-                )
+                assistant_name = recalled.assistant_name
+                options["memory_prompt"] = recalled.voice_prompt()
+            stream = self._engine.stream_voice_response(context, assistant_name, model_name, **options)
             async with aclosing(stream):
                 async for text in stream:
                     if reply.cancelled.is_set():
                         return
                     pending = reply.feed(pending + text)
             if pending.strip() and not reply.cancelled.is_set():
-                reply.phrases.put(pending.strip())
+                reply.queue_phrase(pending)
 
-        if reply.cancelled.is_set():
-            return
-        await self._run_until_cancelled(
-            generate(), lambda: reply.cancelled.is_set() or reply.playback_error is not None,
-        )
+        def cancelled():
+            if self._model_loading is not None:
+                state = self._model_loading.state
+                if state.phase != "ready" or state.model != model_name:
+                    reply.cancelled.set()
+            return reply.cancelled.is_set() or reply.playback_error is not None
+
+        if not cancelled():
+            await self._run_until_cancelled(generate(), cancelled)
 
     @staticmethod
-    async def _run_until_cancelled(operation: Coroutine, cancelled: Callable[[], bool]) -> None:
+    async def _run_until_cancelled(operation: Coroutine, cancelled: Callable[[], bool]) -> bool:
         task = asyncio.create_task(operation)
         while not task.done():
             if cancelled():
                 task.cancel()
-                break
+                await asyncio.gather(task, return_exceptions=True)
+                return False
             await asyncio.wait((task,), timeout=0.04)
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            if not cancelled():
-                raise
+        if cancelled():
+            await asyncio.gather(task, return_exceptions=True)
+            return False
+        await task
+        return True

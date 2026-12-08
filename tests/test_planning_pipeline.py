@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agent_controller import AgentController
+from config import SYSTEM_PROMPT, SYSTEM_PROMPT_WORKSPACE
 from planning_agent import PlanningAgent
 
 class TestPlanningPipeline(unittest.TestCase):
@@ -31,11 +32,20 @@ class TestPlanningPipeline(unittest.TestCase):
         self.ctrl.files.loaded_files = {
             "main.py": {"content": "print('hello')", "numbered": "1: print('hello')"}
         }
+        self.ctrl.files.last_file_load_success = True
         
         mock_generate_plan.return_value = "<details><summary>📋 Plan</summary>Plan de test</details>"
         
-        # Message CODE
-        result = self.ctrl.process_user_message_sync("Corrige le fichier main.py", status_callback=lambda x: None)
+        # Isoler le routeur pour un test unitaire déterministe (sans appel réseau)
+        with patch.object(self.ctrl.router, 'process_intent', return_value={
+            "handled": False,
+            "action": "none",
+            "message": "",
+            "system_context": "",
+            "semantic_intent": "CODE_MODIFICATION"
+        }):
+            # Message CODE
+            result = self.ctrl.process_user_message_sync("Corrige le fichier main.py", status_callback=lambda x: None)
         
         # L'agent de planification doit être appelé
         mock_generate_plan.assert_called_once()
@@ -61,6 +71,23 @@ class TestPlanningPipeline(unittest.TestCase):
         # Les balises <think> doivent être supprimées
         self.assertNotIn("<think>", plan)
         self.assertIn("Plan brut avec  et le plan final.", plan)
+
+    def test_command_mode_keeps_command_format_and_restores_dialogue_prompt(self):
+        prompts = []
+
+        def respond(*_args, **_kwargs):
+            prompts.append(self.ctrl.engine.system_prompt)
+            return "Réponse de test"
+
+        self.ctrl.engine.get_response.side_effect = respond
+        with patch.object(self.ctrl.router, "process_intent", side_effect=[
+            {"action": "none", "semantic_intent": "COMMAND_EXECUTION"},
+            {"action": "none", "semantic_intent": "CHAT"},
+        ]):
+            self.ctrl.process_user_message_sync("Lance les tests.")
+            self.ctrl.process_user_message_sync("Salut")
+
+        self.assertEqual(prompts, [SYSTEM_PROMPT_WORKSPACE, SYSTEM_PROMPT])
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ __pycache__/
 *.pyo
 *.pyd
 .env
+.env.*
 venv/
 env/
 
@@ -23,3 +24,8 @@ avatar/*
 *.log
 data/diagnostic.log
 compressed_context.txt
+/test_out.txt
+
+# Instantanés de session et rapports générés localement
+.anna/
+graphify-out/

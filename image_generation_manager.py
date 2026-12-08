@@ -4,11 +4,11 @@ from image_prompt_builder import ImagePromptBuilder
 from image_param_update_interpreter import ImageParamUpdateInterpreter
 
 class ImageGenerationManager:
-    def __init__(self, ai_engine):
+    def __init__(self, ai_engine, *, settings=None):
         """
         Initialise l'orchestrateur central de la génération d'images.
         """
-        self.settings = ImageSettingsManager()
+        self.settings = ImageSettingsManager(settings=settings)
         self.service = StableDiffusionService(self.settings.api_url)
         self.prompt_builder = ImagePromptBuilder(ai_engine)
         self.interpreter = ImageParamUpdateInterpreter(ai_engine)
@@ -143,7 +143,7 @@ class ImageGenerationManager:
         Déclenche la génération réelle via le StableDiffusionService.
         """
         try:
-            result = self.service.generate_image(params, output_dir=self.settings.output_dir)
+            result = self.service.generate_image(params)
             if result.get("status") == "success":
                 return {
                     "type": "image_generation_result",

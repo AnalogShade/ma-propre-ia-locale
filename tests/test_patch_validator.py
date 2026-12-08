@@ -494,7 +494,8 @@ def unclosed():
         # Démarrage de la session
         editor.start_session(temp_dir, create_blocks, edit_blocks)
         
-        session_file = temp_dir / ".anna" / "changes_session.json"
+        from app_data import storage
+        session_file = storage.path(storage.session_name(temp_dir))
         assert session_file.exists(), "Le fichier de session changes_session.json n'a pas été créé !"
         
         # Lecture et validation de l'état initial PROPOSED
@@ -562,7 +563,8 @@ def unclosed():
         content = test_file.read_text(encoding="utf-8")
         assert "hello" in content, "Le fichier n'a pas été mis à jour après le réessai."
         
-        session_file = temp_dir / ".anna" / "changes_session.json"
+        from app_data import storage
+        session_file = storage.path(storage.session_name(temp_dir))
         with open(session_file, 'r', encoding='utf-8') as f:
             session_data = json.load(f)
             

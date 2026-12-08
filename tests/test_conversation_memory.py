@@ -9,7 +9,7 @@ import pytest
 from agent_controller import AgentController
 from live_voice import LiveVoiceSession
 from memory_manager import MemoryChange, MemoryManager
-from memory_rules import ASSISTANT, FACTS, USER, memory_intent
+from memory_rules import ASSISTANT, EPISODES, FACTS, PERSPECTIVES, USER, memory_intent
 from stt_manager import LiveTranscription
 
 
@@ -150,6 +150,66 @@ def test_written_save_is_available_to_voice_without_recent_history(controller, m
     assert played_turn(controller, "Qu’est-ce que Globe Rouge ?") == "C’est l’atelier de céramique."
 
 
+@pytest.mark.parametrize("learn_in_voice", [True, False])
+def test_anna_recalls_her_own_perspective_and_a_shared_episode_after_restart(controller, monkeypatch, learn_in_voice):
+    message = "Pour notre histoire d’un phare qui projette des constellations, quel type de récit t’attire ?"
+    answer = "J’ai un faible pour les récits nocturnes. Ton phare me plaît pour son contraste entre mer et ciel."
+    perspective = "J’ai un faible pour les récits nocturnes."
+    human_excerpt = "un phare qui projette des constellations"
+    reply_excerpt = "Ton phare me plaît pour son contraste entre mer et ciel."
+
+    async def classify(text, action, recent, *_args):
+        assert text == message and action == "auto"
+        assert recent == [{"role": "assistant", "content": answer}]
+        return [
+            proposal(PERSPECTIVES, "récits", perspective, perspective),
+            proposal(EPISODES, "phare des constellations", reply_excerpt, human_excerpt),
+            proposal(PERSPECTIVES, "musique", "J’aime le jazz", "J’aime le jazz"),
+            proposal(EPISODES, "fausse excursion", "Nous avons vu un phare en vacances", human_excerpt),
+            proposal(USER, "goût", "Récits nocturnes", perspective),
+        ]
+
+    async def voice(*_args, **_kwargs):
+        yield answer
+
+    monkeypatch.setattr(controller.engine, "plan_memory", classify)
+    monkeypatch.setattr(controller.engine, "stream_voice_response", voice)
+    monkeypatch.setattr(controller.engine, "get_response", lambda *_args, **_kwargs: answer)
+    if learn_in_voice:
+        assert played_turn(controller, message) == answer
+    else:
+        assert controller.process_user_message_sync(message)["content"] == answer
+    drain(controller)
+
+    reopened = AgentController()
+    sources = reopened.memory.sources()
+    assert set(sources[PERSPECTIVES]) == {"recits"}
+    assert set(sources[EPISODES]) == {"phare_des_constellations"}
+    assert not sources[USER]
+    question = "Peux-tu me parler de toi et de ce que tu retiens de nos échanges ?"
+    calls = []
+
+    def capture(history, memory_prompt):
+        assert len(history) == 1 and history[0]["content"] == question
+        assert perspective in memory_prompt
+        assert human_excerpt in memory_prompt and reply_excerpt in memory_prompt
+        calls.append(memory_prompt)
+        return "Je me rappelle notre idée de phare."
+
+    if learn_in_voice:
+        monkeypatch.setattr(reopened.router, "process_intent", lambda *args, **kw: {"semantic_intent": "CHAT"})
+        monkeypatch.setattr(reopened.engine, "get_response", lambda history, **kw: capture(history, kw["assistant_summary"]))
+        reopened.process_user_message_sync(question)
+    else:
+        async def recall(history, _name, _model, *, memory_prompt):
+            yield capture(history, memory_prompt)
+
+        monkeypatch.setattr(reopened.engine, "stream_voice_response", recall)
+        played_turn(reopened, question)
+    assert len(calls) == 1
+    drain(reopened)
+
+
 def test_correction_coalesces_legacy_aliases_and_forget_is_per_owner(controller, monkeypatch):
     files = {
         "user_profile.json": {"cheveux": "châtains", "physical_characteristic": "les cheveux châtains"},
@@ -220,11 +280,15 @@ def test_forget_uses_the_requested_named_fact_and_keeps_other_subjects(controlle
     assert MemoryManager().user_profile == {"nom": "Morgan"}
 
 
-def test_background_ignores_fleeting_or_incidental_model_proposals(controller, monkeypatch):
-    message = "Ma voisine dit qu’elle préfère les réponses courtes."
-
+@pytest.mark.parametrize("message", [
+    "Ma voisine dit qu’elle préfère les réponses courtes.",
+    "On est encore le soir.",
+    "Il est 23:15.",
+    "Il est 23h.",
+])
+def test_background_ignores_fleeting_or_incidental_model_proposals(controller, monkeypatch, message):
     async def classify(*args):
-        return [proposal(FACTS, "voisine", "La voisine préfère les réponses courtes.", message)]
+        return [proposal(FACTS, "souvenir", message, message)]
 
     monkeypatch.setattr(controller.engine, "plan_memory", classify)
     controller.process_user_message_sync(message)
@@ -388,3 +452,76 @@ def test_summary_advances_through_a_rolling_history_and_rejects_stale_results(tm
     reopened.clear()
     reopened.save_summary(continuation, "Résumé incompatible avec l’effacement.")
     assert not reopened.compressed_context()
+
+
+def test_app_restart_keeps_old_history_on_disk_and_summarizes_only_the_new_session(monkeypatch):
+    previous = MemoryManager()
+    for _ in range(15):
+        previous.add_message("user", "On est encore le soir.")
+    previous.save_summary(previous.summary_batch(10), "Ancien échange du soir.")
+    history_path = Path("data/history.json")
+    previous_transcript = history_path.read_bytes()
+
+    reopened = AgentController()
+    assert history_path.read_bytes() == previous_transcript
+    assert reopened.memory.get_context() == []
+    assert reopened.memory.compressed_context() == ""
+    assert reopened.memory.summary_batch(10) is None
+
+    for _ in range(15):
+        reopened.memory.add_message("user", "Conversation du matin.")
+
+    async def summarize(previous_summary, messages, model):
+        assert previous_summary == ""
+        assert [row["content"] for row in messages] == ["Conversation du matin."] * 5
+        return "Création du projet le matin."
+
+    monkeypatch.setattr(reopened.engine, "summarize_memory", summarize)
+    reopened.conversation.resume_learning()
+    drain(reopened)
+    assert reopened.memory.compressed_context() == "Création du projet le matin."
+
+
+def test_learning_interrupted_at_close_resumes_without_reopening_the_conversation(controller, monkeypatch):
+    statement = "Mon atelier de céramique s’appelle Atelier Lune."
+    started = Event()
+
+    async def interrupted(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(controller.engine, "plan_memory", interrupted)
+    controller.process_user_message_sync(statement)
+    assert started.wait(2)
+    controller.conversation.close()
+    drain(controller)
+    assert not controller.memory.facts
+
+    reopened = AgentController()
+
+    async def classify(text, action, recent, *_args):
+        assert (text, action) == (statement, "auto")
+        assert recent == [{"role": "assistant", "content": "Réponse de test."}]
+        return [proposal(FACTS, "atelier_lune", statement, statement)]
+
+    monkeypatch.setattr(reopened.engine, "plan_memory", classify)
+    reopened.conversation.resume_learning()
+    drain(reopened)
+    assert reopened.memory.get_context() == []
+    assert reopened.memory.next_pending() is None
+    assert reopened.memory.facts["atelier_lune"]["value"] == statement
+
+
+def test_conversation_limits_large_previous_messages_and_keeps_current_request(controller):
+    previous = "début " + "extrait " * 4000 + "fin"
+    for _ in range(12):
+        controller.memory.add_message("user", previous)
+        controller.memory.add_message("assistant", previous)
+    current = "Analyse ce texte : " + "nouveau contenu " * 2000
+    with controller.conversation.turn(current) as turn:
+        context = controller.conversation.context_for(turn).history
+        assert context[-1]["content"] == current
+        assert 0 < sum(len(row["content"]) for row in context[:-1]) <= 12_000
+        assert context[-2]["content"].startswith("début ")
+        assert context[-2]["content"].endswith("fin")
+        assert controller.memory.get_context(2)[0]["content"] == previous

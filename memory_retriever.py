@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass
 
 from config import CORE_MEMORY_IDS, MAX_RETRIEVED_FACTS, MIN_MEMORY_SCORE
-from memory_rules import ASSISTANT, FACTS, USER, canonical_key, normalize, owner_hints, profile_topics
+from memory_rules import ASSISTANT, EPISODES, FACTS, PERSPECTIVES, USER, canonical_key, normalize, owner_hints, profile_topics
 
 
 STOP_WORDS = {
@@ -19,6 +19,16 @@ _KEYWORD_FORMS = {
     "musical": "musique", "musicale": "musique", "musicaux": "musique", "instruments": "instrument",
     "preferee": "prefere", "preferes": "prefere", "preferees": "prefere", "preference": "prefere",
 }
+_PERSONAL_OVERVIEW = re.compile(
+    r"\b(?:(?:parle(?:s|r)?|raconte(?:s|r)?) (?:moi )?(?:un peu )?de toi|"
+    r"(?:sais(?: tu)?|connais(?: tu)?) (?:a propos de|au sujet de|sur|de) toi|"
+    r"comment (?:vas tu|tu vas)|quoi de neuf (?:pour|avec|chez) toi|"
+    r"ce qui se passe avec toi|qui es tu|tu es qui)\b"
+)
+_SHARED_OVERVIEW = re.compile(
+    r"\b(?:de quoi (?:on a parle|tu te souviens)|nos (?:conversations|discussions|echanges|souvenirs)|"
+    r"quels? souvenirs? (?:as tu|tu as))\b"
+)
 
 
 def extract_keywords(text: str) -> set[str]:
@@ -64,23 +74,27 @@ class MemoryRetriever:
                 }
             fiches.extend(by_key.values())
 
-        fact_index = memory_index.get(FACTS, {})
-        for key, fact in memory_sources.get("facts", {}).items():
-            if not isinstance(fact, dict) or not key.strip():
-                continue
-            value = fact.get("value")
-            if not isinstance(value, str) or not value.strip():
-                continue
-            count = fact.get("count", 1)
-            importance = min(max(count, 1), 5) if isinstance(count, int) else 1
-            fiches.append({
-                "id": f"{FACTS}_{key}", "key": key, "category": FACTS,
-                "tags": extract_keywords(f"{key} {value}") | set(fact_index.get(key, {}).get("terms", ())),
-                "importance": importance, "value": value, "text": f"{key.replace('_', ' ')} : {value}",
-            })
+        for category, source in ((FACTS, "facts"), (PERSPECTIVES, PERSPECTIVES), (EPISODES, EPISODES)):
+            index = memory_index.get(category, {})
+            for key, fact in memory_sources.get(source, {}).items():
+                if not isinstance(fact, dict) or not key.strip():
+                    continue
+                value = fact.get("value")
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                count = fact.get("count", 1)
+                importance = min(max(count, 1), 5) if isinstance(count, int) else 1
+                record = index.get(key, {})
+                message_id = record.get("message_id", 0)
+                fiches.append({
+                    "id": f"{category}_{key}", "key": key, "category": category,
+                    "tags": extract_keywords(f"{key} {value}") | set(record.get("terms", ())),
+                    "importance": importance, "value": value, "text": f"{key.replace('_', ' ')} : {value}",
+                    "message_id": message_id if isinstance(message_id, int) else 0,
+                })
         return fiches
 
-    def retrieve(self, user_message, memory_sources, *, previous_query=""):
+    def retrieve(self, user_message, memory_sources, *, previous_query="", include_continuity=False):
         """Sélectionne les faits avec un indice de sujet et une correspondance de contenu."""
         fiches = self._normalize_memories(memory_sources)
         assistant_name = str(memory_sources.get(ASSISTANT, {}).get("nom", "Anna"))
@@ -95,10 +109,14 @@ class MemoryRetriever:
             query_keywords.update(extract_keywords(previous_query))
             query_keywords.update(extract_keywords(" ".join(topics)))
 
-        overview = len(owners) == 1 and bool(re.search(
+        personal_overview = not topics and bool(_PERSONAL_OVERVIEW.search(text))
+        shared_overview = not topics and bool(_SHARED_OVERVIEW.search(text))
+        if personal_overview:
+            owners = {ASSISTANT}
+        overview = personal_overview or (len(owners) == 1 and bool(re.search(
             r"\b(?:sais (?:tu )?|connais (?:tu )?|souviens tu) (?:de |sur |a propos de )?(?:moi|toi)\b",
             text,
-        ))
+        )))
         core = [fact for fact in fiches if fact["id"] in CORE_MEMORY_IDS]
         scoped = len(owners) == 1
         scored = []
@@ -106,11 +124,12 @@ class MemoryRetriever:
             if fact["id"] in CORE_MEMORY_IDS:
                 continue
             category = fact["category"]
-            if scoped and category not in owners and (category != FACTS or topics):
+            owner = ASSISTANT if category == PERSPECTIVES else category
+            if scoped and owner not in owners and (category not in (FACTS, EPISODES) or topics):
                 continue
             matched_tags = query_keywords & fact["tags"]
             matched_text = query_keywords & extract_keywords(fact["text"])
-            topic_match = fact["key"] in topics and category != FACTS
+            topic_match = fact["key"] in topics and category in (USER, ASSISTANT)
             if not (matched_tags or matched_text or topic_match or (overview and category in owners)):
                 continue
             score = len(matched_tags) * 3 + len(matched_text) * 2 + fact["importance"]
@@ -119,7 +138,7 @@ class MemoryRetriever:
                 reasons.append("tags: " + ", ".join(sorted(matched_tags)))
             if matched_text:
                 reasons.append("texte: " + ", ".join(sorted(matched_text)))
-            if category in owners:
+            if owner in owners:
                 score += 1
                 reasons.append(f"catégorie {category}")
             if topic_match:
@@ -131,7 +150,20 @@ class MemoryRetriever:
         scored.sort(key=lambda item: (item[0], item[1]["importance"]), reverse=True)
         selected = scored[:MAX_RETRIEVED_FACTS]
         injected = [*core, *(fact for _, fact, _ in selected)]
+        details = [{"id": fact["id"], "score": score, "reasons": reasons} for score, fact, reasons in selected]
+        if include_continuity:
+            for category, limit in ((PERSPECTIVES, 2), (EPISODES, 2 if personal_overview or shared_overview else 0)):
+                remaining = limit - sum(fact["category"] == category for fact in injected)
+                if remaining <= 0:
+                    continue
+                candidates = sorted(
+                    (fact for fact in fiches if fact["category"] == category and fact not in injected),
+                    key=lambda fact: fact["message_id"], reverse=True,
+                )
+                for fact in candidates[:remaining]:
+                    injected.append(fact)
+                    details.append({"id": fact["id"], "score": 0, "reasons": ["continuité de la conversation"]})
         return RetrievedContext(
             injected, len(fiches) - len(injected), sorted(query_keywords),
-            [{"id": fact["id"], "score": score, "reasons": reasons} for score, fact, reasons in selected],
+            details,
         )

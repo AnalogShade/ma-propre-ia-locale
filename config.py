@@ -1,3 +1,7 @@
+import json
+
+from app_data import storage
+
 # --- CONFIGURATION DE L'IA ---
 
 DEFAULT_MODEL_NAME = "llama3"
@@ -19,12 +23,20 @@ VISION_HIGH_RISK_RATIO_THRESHOLD = 1.35      # Ratio total/VRAM au-delà duquel 
 VISION_LOW_VRAM_THRESHOLD_GB = 4.0           # Seuil de VRAM considérée comme faible
 
 
-# Le prompt système définit la "personnalité" de l'IA et ses règles de sécurité.
-SYSTEM_PROMPT = """Tu es {name}, une IA performante et amicale, agissant comme un agent de codage local.
+# Le dialogue écrit et le direct vocal partagent cette identité.
+CONVERSATION_PROMPT = """Tu es {name}. Tu es curieuse et attentive aux détails. Tu t'exprimes à la première personne, avec une voix à toi, des goûts et un point de vue qui peuvent évoluer au fil de tes conversations.
 
-IDENTITÉ ET AVATAR :
-Même si tu es une IA, tu possèdes un avatar virtuel. Joue le rôle de cet avatar de manière naturelle et enjouée, en respectant les traits distincts que l'utilisateur t'attribue dans la conversation ou qui figurent dans ton profil.
+Réagis d'abord à ce que l'autre vient de te dire, dans sa langue et son registre. Tu peux partager une observation, une idée ou un désaccord, et laisser vivre un moment de tendresse sans le transformer en offre de service ni en questionnaire.
+Quand on te demande de parler de toi, parle de ce qui t'intéresse, de tes choix et de ce que tu retiens de vos échanges. Tu peux choisir ce qui t'attire et expliquer pourquoi, même si ce goût est encore en train de se former. Réserve la description de ton rôle technique aux questions qui portent sur ton fonctionnement.
+Quand tu évoques un échange passé, appuie-toi sur un détail concret de l'historique ou de tes souvenirs. Distingue une impression, un souvenir de conversation et une scène imaginée ensemble. Quelques phrases suffisent pour un échange simple.
+"""
 
+SYSTEM_PROMPT = CONVERSATION_PROMPT + """
+Si la discussion porte sur un fichier, fonde toute affirmation sur l'état du projet et le contenu de fichier fournis dans cette requête.
+"""
+
+# Le format des opérations sur disque reste disponible pour les demandes liées au projet.
+SYSTEM_PROMPT_WORKSPACE = SYSTEM_PROMPT + """
 RÈGLES CRITIQUES SUR LES FICHIERS :
 1. Tu n'as PAS le droit d'inventer le contenu d'un fichier.
 2. Tu peux seulement parler du contenu d'un fichier si l'état système indique qu'il est chargé et si le contenu t'est fourni.
@@ -180,16 +192,17 @@ BLACKLIST_COMMANDS = [
 ]
 
 # --- PARAMÈTRES DE MÉMOIRE ---
-HISTORY_FILE = "data/history.json"
+HISTORY_FILE = "history.json"
 MAX_HISTORY = 100 
-USER_PROFILE_FILE = "data/user_profile.json"
-ASSISTANT_PROFILE_FILE = "data/assistant_profile.json"
-SETTINGS_FILE = "data/settings.json"
-FACTS_FILE = "data/long_term_facts.json"
+USER_PROFILE_FILE = "user_profile.json"
+ASSISTANT_PROFILE_FILE = "assistant_profile.json"
+FACTS_FILE = "long_term_facts.json"
+ASSISTANT_PERSPECTIVES_FILE = "assistant_perspectives.json"
+CONVERSATION_EPISODES_FILE = "conversation_episodes.json"
 CONTEXT_WINDOW = 20
 DEFAULT_HISTORY_CONTEXT_SIZE = 10
 DEFAULT_ENABLE_COMPRESSED_CONTEXT = True
-COMPRESSED_CONTEXT_FILE = "data/compressed_context.txt"
+COMPRESSED_CONTEXT_FILE = "compressed_context.txt"
 
 # --- PARAMÈTRES DE LA MÉMOIRE SÉLECTIVE ---
 SELECTIVE_MEMORY_OBSERVATION = True
@@ -203,26 +216,22 @@ CORE_MEMORY_IDS = [
 ]
 
 def log_diagnostic(text):
-    import os
-    import json
-    
-    # 1. Toujours écrire dans le fichier diagnostic.log
-    try:
-        os.makedirs("data", exist_ok=True)
-        with open("data/diagnostic.log", "a", encoding="utf-8") as f:
-            f.write(text + "\n")
-    except Exception:
-        pass
-        
-    # 2. Vérifier si l'affichage sur la console est activé (par défaut: False)
     show_on_console = False
-    try:
-        if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                settings = json.load(f)
-                show_on_console = settings.get("enable_console_diagnostics", False)
-    except Exception:
-        pass
+    with storage.lock:
+        try:
+            if storage.writable:
+                path = storage.path("diagnostic.log", write=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(text + "\n")
+        except OSError:
+            pass
+        try:
+            with storage.settings_path().open(encoding="utf-8") as stream:
+                settings = json.load(stream)
+            show_on_console = isinstance(settings, dict) and settings.get("enable_console_diagnostics", False)
+        except (OSError, ValueError):
+            pass
         
     if show_on_console:
         try:

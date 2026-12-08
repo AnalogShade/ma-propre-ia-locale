@@ -21,7 +21,6 @@ def test_fallback_routing():
     
     try:
         ctrl = AgentController()
-        ctrl.clear_history()
         
         # S'assurer qu'Ollama est disponible avant de faire les tests LLM
         models = ctrl.engine.get_installed_models()
@@ -91,4 +90,6 @@ def test_fallback_routing():
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 if __name__ == "__main__":
-    test_fallback_routing()
+    import pytest
+
+    raise SystemExit(pytest.main([__file__]))

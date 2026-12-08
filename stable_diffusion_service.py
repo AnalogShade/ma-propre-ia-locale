@@ -3,6 +3,8 @@ import urllib.error
 import json
 import time
 
+from app_data import OUTPUT_IMAGES, storage
+
 class StableDiffusionService:
     def __init__(self, api_url="http://127.0.0.1:7860"):
         """
@@ -101,7 +103,7 @@ class StableDiffusionService:
         except Exception:
             return {"progress": 0.0, "eta": 0.0}
 
-    def generate_image(self, params, output_dir=None):
+    def generate_image(self, params):
         """
         Génère une image réelle via l'API de Stable Diffusion (txt2img) de façon sécurisée.
         """
@@ -141,7 +143,9 @@ class StableDiffusionService:
                 "width": params.get("width", 512),
                 "height": params.get("height", 512),
                 "sampler_name": params.get("sampler", "Euler a"),
-                "seed": final_seed
+                "seed": final_seed,
+                "send_images": True,
+                "save_images": False,
             }
 
             # 2. Envoi de la requête réelle txt2img
@@ -156,7 +160,6 @@ class StableDiffusionService:
             
             # 3. Décodage Base64 et sauvegarde physique
             import base64
-            import os
             
             image_path = None
             if "images" in data and len(data["images"]) > 0:
@@ -166,39 +169,13 @@ class StableDiffusionService:
                     image_base64 = image_base64.split(",")[1]
                 image_bytes = base64.b64decode(image_base64)
                 
-                # Nom de fichier unique basé sur le timestamp et la seed
-                timestamp = int(time.time())
-                filename = f"image_{timestamp}_{final_seed}.png"
-                
-                # Validation et détermination du dossier de sortie absolu
-                default_dir = os.path.abspath(os.path.join("data", "output_images"))
-                target_dir = os.path.abspath(output_dir) if (output_dir and output_dir.strip()) else default_dir
-                
-                # Tente de créer et d'écrire dans target_dir. Si échec, repli vers default_dir.
-                success = False
-                error_msg = ""
-                try:
-                    os.makedirs(target_dir, exist_ok=True)
-                    image_path = os.path.join(target_dir, filename)
-                    with open(image_path, "wb") as f:
-                        f.write(image_bytes)
-                    success = True
-                except Exception as ex:
-                    error_msg = str(ex)
-                    print(f"[SD SERVICE WARNING] Échec de l'écriture dans le dossier cible {target_dir} ({ex}). Repli sur le dossier par défaut.")
-                
-                if not success:
-                    # Repli sur le dossier par défaut
-                    try:
-                        os.makedirs(default_dir, exist_ok=True)
-                        image_path = os.path.join(default_dir, filename)
-                        with open(image_path, "wb") as f:
-                            f.write(image_bytes)
-                    except Exception as e_default:
-                        # Si même le repli échoue, on lève une exception pour informer l'utilisateur de l'échec
-                        raise IOError(f"Impossible d'enregistrer l'image dans le répertoire cible ni dans le répertoire par défaut. Erreurs : {error_msg} / {str(e_default)}")
-                
-                image_path = os.path.abspath(image_path)
+                filename = f"image_{time.time_ns()}_{final_seed}.png"
+                with storage.lock:
+                    path = storage.path(f"{OUTPUT_IMAGES}/{filename}", write=True)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("xb") as stream:
+                        stream.write(image_bytes)
+                    image_path = str(path)
             
             return {
                 "status": "success",

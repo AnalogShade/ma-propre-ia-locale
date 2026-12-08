@@ -1,15 +1,24 @@
 import asyncio
+import json
 import queue
 import threading
 from collections import deque
+from contextlib import nullcontext
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 
 duplex_audio = pytest.importorskip("duplex_audio")
 import live_voice
+from ai_engine import AIEngine
+from config import CONVERSATION_PROMPT
+from conversation_memory import ConversationMemory
 from live_voice import LiveVoiceSession
+from memory_manager import MemoryManager
+from model_loading import ModelLoading
+from settings_manager import ConversationPreferences, SettingsManager
 from stt_manager import LiveTranscription, STTManager, SpeechConfirmation
 from tts_manager import TTSManager
 
@@ -163,9 +172,13 @@ def _expect(session, kind, text=None):
 def test_same_microphone_stream_during_generation_and_playback(duplex):
     memory = _InMemoryHistory()
     finish_generation = threading.Event()
+    duplex.tts.volume = 0.5
 
     async def reply(turn):
-        yield "Salut. "
+        if turn == 2:
+            yield "Oh, je suis désolée que ta journée ait été difficile."
+            return
+        yield "Ça me fait plaisir de te voir aussi. "
         while not finish_generation.is_set():
             await asyncio.sleep(0.01)
         yield "Comment ça va?"
@@ -175,20 +188,92 @@ def test_same_microphone_stream_during_generation_and_playback(duplex):
     session.start()
     try:
         _expect(session, "state", "listening")
-        duplex.record("Allô Anna")
+        greeting = "Bonjour, je suis content de te voir."
+        duplex.record(greeting)
         _expect(session, "state", "speaking")
-        assert duplex.heard.get(timeout=5) == 2000
+        _expect(session, "emotion", "happy")
+        assert duplex.heard.get(timeout=5) == 1000
         assert duplex.streams[0].active
         finish_generation.set()
-        _expect(session, "assistant", "Salut. Comment ça va?")
+        assert session.events.get(timeout=5) == ("assistant", "Ça me fait plaisir de te voir aussi. Comment ça va?")
+        _expect(session, "state", "listening")
+
+        duplex.record("J’ai eu une journée difficile.")
+        _expect(session, "emotion", "sad")
+        _expect(session, "assistant", "Oh, je suis désolée que ta journée ait été difficile.")
         _expect(session, "state", "listening")
         assert len(duplex.streams) == 1
         assert duplex.streams[0].active
-        assert engine.contexts[0][-1] == {"role": "user", "content": "Allô Anna"}
+        assert engine.contexts[0][-1] == {"role": "user", "content": greeting}
     finally:
         session.stop()
         _expect(session, "finished")
     assert duplex.streams[0].closed.is_set()
+
+
+def test_adaptive_pacing_applies_per_phrase_without_speaking_markers(duplex, monkeypatch):
+    pytest.importorskip("piper.config")
+    style = "Je préfère les répliques courtes."
+    SettingsManager().set_conversation_preferences(ConversationPreferences(style, True))
+    memory = _InMemoryHistory()
+    spoken = []
+    pauses = []
+    write_pause = duplex_audio.DuplexAudio.write_pause
+
+    def synthesize(text, syn_config=None):
+        spoken.append((text, syn_config.length_scale if syn_config else None))
+        yield SimpleNamespace(audio_int16_array=np.full(duplex_audio.FRAME_SAMPLES, 2000, dtype=np.int16))
+
+    def record_pause(audio, milliseconds, cancelled):
+        pauses.append(milliseconds)
+        return write_pause(audio, milliseconds, cancelled)
+
+    duplex.tts.voice.config.length_scale = 1.05
+    duplex.tts.voice.synthesize = synthesize
+    monkeypatch.setattr(duplex_audio.DuplexAudio, "write_pause", record_pause)
+
+    def handle(request):
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/generate":
+            return httpx.Response(200, json={"done": True, "done_reason": "load"})
+        assert request.url.path == "/api/chat"
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        assert CONVERSATION_PROMPT.format(name="Anna") in prompt
+        assert "Date et heure locales" in prompt
+        assert style in prompt
+        assert "[[voix 100 120]]" in prompt
+        chunks = (
+            "[[vo", "ix 90 125]]\nUne première phrase. ",
+            "[[voix lent 20]] Puis une deuxième. ",
+            "[[voix 130 500]] Et une troisième. ", "Un dernier mot.",
+        )
+        lines = [json.dumps({"message": {"content": chunk}, "done": False}) for chunk in chunks]
+        lines.append(json.dumps({"done": True}))
+        return httpx.Response(200, text="\n".join(lines))
+
+    engine = AIEngine()
+    monkeypatch.setattr(engine, "_local_voice_client", lambda: httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handle),
+    ))
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, memory)
+    session.start()
+    try:
+        _expect(session, "state", "listening")
+        duplex.record("Comment ça va aujourd’hui ?")
+        expected = "Une première phrase. Puis une deuxième. Et une troisième. Un dernier mot."
+        _expect(session, "assistant", expected)
+        assert memory.history[-1] == {"role": "assistant", "content": expected}
+        assert spoken == [
+            ("Une première phrase.", pytest.approx(1.05 * 100 / 90)),
+            ("Puis une deuxième.", None),
+            ("Et une troisième.", pytest.approx(1.05 * 100 / 115)),
+            ("Un dernier mot.", None),
+        ]
+        assert pauses == [125, 300]
+    finally:
+        session.stop()
+        _expect(session, "finished")
 
 
 @pytest.mark.parametrize("during_playback", [False, True])
@@ -203,7 +288,7 @@ def test_voiced_interruption_cancels_reply_and_transcribes_next_turn(duplex, dur
             return
         try:
             if during_playback:
-                yield "Première phrase. "
+                yield "Première phrase, je suis contente. "
             waiting_for_ollama.set()
             await asyncio.Event().wait()
         finally:
@@ -218,10 +303,12 @@ def test_voiced_interruption_cancels_reply_and_transcribes_next_turn(duplex, dur
         assert waiting_for_ollama.wait(timeout=5)
         _expect(session, "state", "speaking" if during_playback else "responding")
         if during_playback:
+            _expect(session, "emotion", "happy")
             assert duplex.heard.get(timeout=5) == 1000
         duplex.record("Attends, autre question")
         _expect(session, "state", "barge_in")
         assert closed_generation.wait(timeout=5)
+        _expect(session, "emotion", "neutral")
         _expect(session, "assistant", "Je t’écoute.")
         assert len(duplex.streams) == 1
         assert duplex.streams[0].active
@@ -291,11 +378,177 @@ def test_ending_session_during_model_load_never_opens_mic(duplex):
     assert not duplex.streams
 
 
+def test_direct_waits_for_the_shared_model_preload(duplex):
+    started = threading.Event()
+    finished = threading.Event()
+
+    class Engine:
+        model = "llama3"
+
+        async def load_model(self, model_name, context_size):
+            started.set()
+            while not finished.is_set():
+                await asyncio.sleep(0.01)
+            return True
+
+        async def unload_model(self, model_name):
+            pass
+
+    engine = Engine()
+    loading = ModelLoading(engine, SimpleNamespace(reserve_model=nullcontext))
+    loading.select(engine.model, 8192)
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, _InMemoryHistory(), model_loading=loading)
+    session.start()
+    try:
+        assert started.wait(3)
+        assert not duplex.streams
+        finished.set()
+        _expect(session, "state", "listening")
+        assert len(duplex.streams) == 1
+    finally:
+        session.stop()
+        loading.close()
+        _expect(session, "finished")
+
+
+def test_loading_dolphin_pauses_memory_work_until_the_model_is_ready(duplex):
+    memory = MemoryManager()
+    memory_started = threading.Event()
+    memory_cancelled = threading.Event()
+    memory_retried = threading.Event()
+    finish_loading = threading.Event()
+
+    class Engine:
+        model = "gemma4:latest"
+
+        async def plan_memory(self, message, action, recent, known, model_name):
+            if model_name == "dolphin-llama3:8b":
+                memory_retried.set()
+                return []
+            memory_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                memory_cancelled.set()
+
+        async def warm_voice_model(self, model_name):
+            assert model_name == "dolphin-llama3:8b"
+            while not finish_loading.is_set():
+                await asyncio.sleep(0.01)
+
+    engine = Engine()
+    conversation = ConversationMemory(memory, engine, SettingsManager())
+    conversation.quiet_delay = 0
+    with conversation.turn("Mon atelier s’appelle Atelier Lune."):
+        pass
+    assert memory_started.wait(timeout=5)
+
+    engine.model = "dolphin-llama3:8b"
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, memory, conversation=conversation)
+    session.start()
+    try:
+        _expect(session, "state", "warming")
+        assert memory_cancelled.wait(timeout=2)
+        assert not memory_retried.wait(timeout=0.15)
+        assert not duplex.streams
+        finish_loading.set()
+        _expect(session, "state", "listening")
+        assert memory_retried.wait(timeout=5)
+    finally:
+        session.stop()
+        _expect(session, "finished")
+        conversation.defer_background()
+        if worker := conversation._worker:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+
+
+def test_switching_models_during_startup_cancels_the_previous_load(duplex):
+    model_loading = threading.Event()
+    cancelled_load = threading.Event()
+    loaded_models = []
+
+    class Engine:
+        model = "gemma4:latest"
+
+        async def warm_voice_model(self, model_name):
+            if model_name == "gemma4:latest":
+                model_loading.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled_load.set()
+            loaded_models.append(model_name)
+
+    engine = Engine()
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, _InMemoryHistory())
+    session.start()
+    try:
+        assert model_loading.wait(timeout=5)
+        engine.model = "dolphin-llama3:8b"
+        _expect(session, "state", "listening")
+        assert cancelled_load.is_set()
+        assert loaded_models == ["dolphin-llama3:8b"]
+    finally:
+        session.stop()
+        _expect(session, "finished")
+
+
+def test_stalled_ollama_load_ends_the_session_with_an_error(duplex, monkeypatch):
+    request_cancelled = threading.Event()
+
+    async def handle(request):
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json={})
+        assert request.url.path == "/api/generate"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            request_cancelled.set()
+
+    engine = AIEngine()
+    engine.model = "dolphin-llama3:8b"
+    monkeypatch.setattr(engine, "_get_request_timeout", lambda: 0.2)
+    monkeypatch.setattr(engine, "_local_voice_client", lambda: httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handle),
+    ))
+    session = LiveVoiceSession(duplex.stt, duplex.tts, engine, _InMemoryHistory())
+    session.start()
+    try:
+        _expect(session, "state", "warming")
+        kind, message = session.events.get(timeout=2)
+        assert kind == "error"
+        assert engine.model in message
+        assert "0.2 s" in message
+        _expect(session, "finished")
+        assert request_cancelled.is_set()
+        assert not duplex.streams
+    finally:
+        session.stop()
+
+
+def test_live_volume_changes_apply_to_queued_audio_and_echo_reference(duplex):
+    transport = duplex_audio.DuplexAudio(get_volume=lambda: duplex.tts.volume)
+    frame_size = duplex_audio.FRAME_SAMPLES
+    samples = np.full(frame_size * 4, 3000, dtype=np.int16)
+    cancelled = threading.Event()
+    assert transport.write(samples, duplex_audio.SAMPLE_RATE, cancelled)
+
+    capture = bytes(frame_size * 2)
+    output = bytearray(capture)
+    for volume, expected_level in [(1.0, 3000), (0.25, 750), (0.0, 0), (0.5, 1500)]:
+        duplex.tts.volume = volume
+        transport._callback(capture, output, frame_size, None, None)
+        expected = np.full(frame_size, expected_level, dtype=np.int16).tobytes()
+        assert output == expected
+        assert transport._capture.get_nowait() == (capture, expected)
+
+
 def test_cancelled_frames_are_not_played_or_used_as_echo_reference():
     transport = duplex_audio.DuplexAudio()
     frame_size = duplex_audio.FRAME_SAMPLES
     cancelled = threading.Event()
-    transport.write(np.full(frame_size, 3000, dtype=np.int16), duplex_audio.SAMPLE_RATE, 1, cancelled)
+    transport.write(np.full(frame_size, 3000, dtype=np.int16), duplex_audio.SAMPLE_RATE, cancelled)
     mark = transport.mark_playback(cancelled)
     cancelled.set()
 
@@ -365,7 +618,7 @@ def test_residual_echo_gate_keeps_independent_voice_during_playback():
     assert sum(start_voice <= start < start_voice + size * 14 for start in heard) >= 6
 
 
-def test_live_transcription_filters_uncertain_segments_without_using_dictation_prompt():
+def test_transcription_detects_language_and_live_voice_filters_uncertain_segments():
     seen = []
 
     def transcribe(audio, **options):
@@ -381,9 +634,11 @@ def test_live_transcription_filters_uncertain_segments_without_using_dictation_p
     manager.model = SimpleNamespace(transcribe=transcribe)
     assert manager.transcribe_live([0.0] * 320) == LiveTranscription("Non.", 2, 1, 0.61, -0.99)
     assert seen[-1]["initial_prompt"] is None
+    assert seen[-1].get("language") is None
     assert not seen[-1]["condition_on_previous_text"]
     manager._transcribe_audio(np.zeros(320, dtype=np.float32))
-    assert seen[-1]["initial_prompt"] == "Bonjour, c'est le Québec, au Canada."
+    assert seen[-1].get("initial_prompt") is None
+    assert seen[-1].get("language") is None
 
 
 def test_silero_rejects_brief_broadband_noise():

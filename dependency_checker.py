@@ -29,6 +29,7 @@ OPTIONAL_DEPS = {
     "faster-whisper": "faster_whisper",
     "piper-tts": "piper",
     "pywebrtc-audio": "pywebrtc_audio",
+    "beautifulsoup4": "bs4",
 }
 
 def is_module_installed(module_name):
@@ -113,6 +114,9 @@ def perform_checks():
     elif not recommended_model_ok:
         messages.append(f"💡 Modèle gemma4:latest non détecté. Vous pouvez l'installer avec 'ollama pull {recommended_model}' ou choisir un modèle compatible.")
         
+    if "beautifulsoup4" in missing_optional:
+        messages.append("🌐 Installez beautifulsoup4 pour activer la lecture de pages et la recherche Web.")
+
     if not sd_ok:
         messages.append("🎨 Stable Diffusion (AUTOMATIC1111) n'est pas détecté. La génération d'images sera inactive.")
         
@@ -197,7 +201,7 @@ def run_console_checker():
             return False
             
     if res["missing_optional"]:
-        safe_print_console("\n⚠ DÉPENDANCES PYTHON OPTIONNELLES MANQUANTES (Audio) :")
+        safe_print_console("\n⚠ DÉPENDANCES PYTHON OPTIONNELLES MANQUANTES")
         for pkg in res["missing_optional"]:
             safe_print_console(f"  - {pkg}")
         print("\nVoulez-vous installer ces dépendances optionnelles ? (o/n) : ", end="")
@@ -225,131 +229,88 @@ def run_console_checker():
     return True
 
 if HAS_TKINTER:
+    from ui import neon_theme as neon
+    from ui.scroll_panel import ScrollPanel
+
     class DependencyCheckerGUI:
         def __init__(self):
             self.root = tk.Tk()
             self.root.title("Anna - Vérification de l'environnement")
-            self.root.geometry("620x560")
-            self.root.configure(bg="#121212")
-            self.root.resizable(False, False)
-            
-            # Centrer la fenêtre
-            self.root.update_idletasks()
-            width = self.root.winfo_width()
-            height = self.root.winfo_height()
-            x = (self.root.winfo_screenwidth() // 2) - (width // 2)
-            y = (self.root.winfo_screenheight() // 2) - (height // 2)
-            self.root.geometry(f'+{x}+{y}')
-            
+            self.root.withdraw()
+            neon.install(self.root)
+
             self.can_proceed = False
             self.results = perform_checks()
             
             self.build_ui()
             self.root.protocol("WM_DELETE_WINDOW", self.quit_app)
+            self.root.update_idletasks()
+            width = max(620, self.root.winfo_reqwidth(), self.list_frame.winfo_reqwidth() + 50)
+            height = min(575, self.root.winfo_screenheight() - 100)
+            x = max(0, (self.root.winfo_screenwidth() - width) // 2)
+            y = max(0, (self.root.winfo_screenheight() - height - 64) // 2)
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+            self.root.minsize(width, min(420, height))
+            self.root.deiconify()
             
         def build_ui(self):
             # En-tête
-            header_frame = tk.Frame(self.root, bg="#121212")
+            header_frame = tk.Frame(self.root, bg=neon.BACKGROUND)
             header_frame.pack(fill="x", padx=20, pady=15)
             
             title_label = tk.Label(
                 header_frame, 
                 text="ANNA - Vérification de l'environnement", 
-                font=("Arial", 14, "bold"), 
-                bg="#121212", 
-                fg="#bb86fc"
+                font=(neon.FONT, 14, "bold"),
+                bg=neon.BACKGROUND,
+                fg=neon.VIOLET
             )
             title_label.pack(anchor="w")
             
             subtitle_label = tk.Label(
                 header_frame, 
                 text="Composants nécessaires et services locaux détectés au démarrage", 
-                font=("Arial", 9, "italic"), 
-                bg="#121212", 
-                fg="#888888"
+                font=(neon.FONT, 9, "italic"),
+                bg=neon.BACKGROUND,
+                fg=neon.MUTED
             )
             subtitle_label.pack(anchor="w", pady=(2, 0))
             
-            # Zone principale
-            self.main_frame = tk.Frame(self.root, bg="#1e1e1e", highlightbackground="#333333", highlightthickness=1)
-            self.main_frame.pack(fill="both", expand=True, padx=20, pady=(0, 15))
-            
-            # Liste
-            self.list_frame = tk.Frame(self.main_frame, bg="#1e1e1e")
-            self.list_frame.pack(fill="both", expand=True, padx=20, pady=20)
-            
-            self.refresh_list_ui()
-            
-            # Zone de logs
-            self.log_frame = tk.Frame(self.main_frame, bg="#1e1e1e")
-            self.log_text = tk.Text(
-                self.log_frame, 
-                font=("Consolas", 8), 
-                bg="#121212", 
-                fg="#88ff88", 
-                height=6, 
-                state="disabled", 
-                relief="flat"
-            )
-            self.log_text.pack(fill="both", expand=True, padx=20, pady=(0, 15))
-            
             # Pied de page (boutons)
-            footer_frame = tk.Frame(self.root, bg="#121212")
-            footer_frame.pack(fill="x", side="bottom", padx=20, pady=(0, 20))
-            
-            self.btn_install = tk.Button(
-                footer_frame, 
-                text="📥 Installer dépendances Python", 
-                font=("Arial", 10, "bold"), 
-                bg="#bb86fc", 
-                fg="#121212", 
-                activebackground="#c79cfd", 
-                activeforeground="#121212",
-                relief="flat",
+            footer_frame = tk.Frame(self.root, bg=neon.BACKGROUND)
+            footer_frame.pack(fill="x", side="bottom", padx=20, pady=(0, 16))
+
+            # Liste des dépendances et services.
+            self.main_frame = tk.Frame(self.root, bg=neon.PANEL, highlightbackground=neon.BORDER, highlightthickness=1)
+            self.main_frame.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+            list_panel = ScrollPanel(self.main_frame, background=neon.PANEL)
+            list_panel.pack(fill="both", expand=True, padx=14, pady=12)
+            self.list_frame = list_panel.body
+            self.refresh_list_ui()
+
+            self.btn_install = neon.Button(
+                footer_frame, text="Installer les dépendances Python", tone="violet",
                 command=self.start_installation,
-                padx=12,
-                pady=6,
-                cursor="hand2"
             )
-            
             if self.results["missing_required"] or self.results["missing_optional"]:
                 self.btn_install.pack(side="left")
-                
-            self.btn_start = tk.Button(
-                footer_frame, 
-                text="🚀 Démarrer Anna", 
-                font=("Arial", 10, "bold"), 
-                bg="#03dac6", 
-                fg="#121212", 
-                activebackground="#04f3dd", 
-                activeforeground="#121212",
-                relief="flat",
-                command=self.start_app,
-                padx=18,
-                pady=6,
-                cursor="hand2"
+
+            self.btn_start = neon.Button(
+                footer_frame, text="Démarrer Anna", tone="primary", command=self.start_app,
+                state="normal" if self.results["can_start"] else "disabled",
             )
-            self.btn_start.pack(side="right", padx=5)
-            
-            self.btn_quit = tk.Button(
-                footer_frame, 
-                text="Quitter", 
-                font=("Arial", 10), 
-                bg="#333333", 
-                fg="white", 
-                activebackground="#444444", 
-                activeforeground="white",
-                relief="flat",
-                command=self.quit_app,
-                padx=12,
-                pady=6,
-                cursor="hand2"
-            )
+            self.btn_start.pack(side="right", padx=(5, 0))
+            self.btn_quit = neon.Button(footer_frame, text="Quitter", tone="red", command=self.quit_app)
             self.btn_quit.pack(side="right")
-            
-            if not self.results["can_start"]:
-                self.btn_start.config(state="disabled", bg="#2c4c49", fg="#666666")
-                
+
+            # Zone de logs
+            self.log_frame = tk.Frame(self.main_frame, bg=neon.PANEL)
+            frame, self.log_text = neon.text_with_scrollbar(
+                self.log_frame, font=(neon.MONO, 9), bg=neon.FIELD, fg=neon.GREEN,
+                height=6, state="disabled", relief="flat", bd=0, padx=8, pady=6,
+            )
+            frame.pack(fill="both", expand=True)
+
         def refresh_list_ui(self):
             for widget in self.list_frame.winfo_children():
                 widget.destroy()
@@ -359,51 +320,51 @@ if HAS_TKINTER:
             row = 0
             
             # Dépendances Python Obligatoires
-            lbl_cat1 = tk.Label(self.list_frame, text="Bibliothèques Python Obligatoires :", font=("Arial", 10, "bold"), bg="#1e1e1e", fg="#bb86fc")
+            lbl_cat1 = tk.Label(self.list_frame, text="Bibliothèques Python Obligatoires :", font=(neon.FONT, 10, "bold"), bg=neon.PANEL, fg=neon.VIOLET)
             lbl_cat1.grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 5))
             row += 1
             
             for pkg, mod in MANDATORY_DEPS.items():
                 installed = is_module_installed(mod)
                 status_text = "✔ Installé" if installed else "❌ Manquant"
-                color = "#03dac6" if installed else "#cf6679"
+                color = neon.BLUE if installed else neon.RED
                 
-                lbl_name = tk.Label(self.list_frame, text=f"  • {pkg}", font=("Arial", 9), bg="#1e1e1e", fg="#e0e0e0")
+                lbl_name = tk.Label(self.list_frame, text=f"  • {pkg}", font=(neon.FONT, 9), bg=neon.PANEL, fg=neon.TEXT)
                 lbl_name.grid(row=row, column=0, sticky="w", pady=2)
                 
-                lbl_status = tk.Label(self.list_frame, text=status_text, font=("Arial", 9, "bold"), bg="#1e1e1e", fg=color)
+                lbl_status = tk.Label(self.list_frame, text=status_text, font=(neon.FONT, 9, "bold"), bg=neon.PANEL, fg=color)
                 lbl_status.grid(row=row, column=1, sticky="w", padx=25, pady=2)
                 row += 1
                 
             # Dépendances Python Optionnelles
-            lbl_cat2 = tk.Label(self.list_frame, text="Bibliothèques Python Optionnelles (Audio) :", font=("Arial", 10, "bold"), bg="#1e1e1e", fg="#bb86fc")
+            lbl_cat2 = tk.Label(self.list_frame, text="Bibliothèques Python optionnelles", font=(neon.FONT, 10, "bold"), bg=neon.PANEL, fg=neon.VIOLET)
             lbl_cat2.grid(row=row, column=0, columnspan=2, sticky="w", pady=(12, 5))
             row += 1
             
             for pkg, mod in OPTIONAL_DEPS.items():
                 installed = is_module_installed(mod)
-                status_text = "✔ Installé" if installed else "⚠ Absent (Audio désactivé)"
-                color = "#03dac6" if installed else "#ffb74d"
+                status_text = "✔ Installé" if installed else "⚠ Absent"
+                color = neon.BLUE if installed else neon.AMBER
                 
-                lbl_name = tk.Label(self.list_frame, text=f"  • {pkg}", font=("Arial", 9), bg="#1e1e1e", fg="#e0e0e0")
+                lbl_name = tk.Label(self.list_frame, text=f"  • {pkg}", font=(neon.FONT, 9), bg=neon.PANEL, fg=neon.TEXT)
                 lbl_name.grid(row=row, column=0, sticky="w", pady=2)
                 
-                lbl_status = tk.Label(self.list_frame, text=status_text, font=("Arial", 9, "bold"), bg="#1e1e1e", fg=color)
+                lbl_status = tk.Label(self.list_frame, text=status_text, font=(neon.FONT, 9, "bold"), bg=neon.PANEL, fg=color)
                 lbl_status.grid(row=row, column=1, sticky="w", padx=25, pady=2)
                 row += 1
                 
             # Outils et Services externes
-            lbl_cat3 = tk.Label(self.list_frame, text="Services locaux & Modèles (Optionnels au lancement) :", font=("Arial", 10, "bold"), bg="#1e1e1e", fg="#bb86fc")
+            lbl_cat3 = tk.Label(self.list_frame, text="Services locaux & Modèles (Optionnels au lancement) :", font=(neon.FONT, 10, "bold"), bg=neon.PANEL, fg=neon.VIOLET)
             lbl_cat3.grid(row=row, column=0, columnspan=2, sticky="w", pady=(12, 5))
             row += 1
             
             # Service Ollama
             ollama_ok = self.results["ollama_available"]
             ollama_status = "✔ En ligne" if ollama_ok else "⚠ Hors ligne (Mode dégradé)"
-            ollama_color = "#03dac6" if ollama_ok else "#ffb74d"
-            lbl_oll_name = tk.Label(self.list_frame, text="  • Service Ollama (127.0.0.1:11434)", font=("Arial", 9), bg="#1e1e1e", fg="#e0e0e0")
+            ollama_color = neon.BLUE if ollama_ok else neon.AMBER
+            lbl_oll_name = tk.Label(self.list_frame, text="  • Service Ollama (127.0.0.1:11434)", font=(neon.FONT, 9), bg=neon.PANEL, fg=neon.TEXT)
             lbl_oll_name.grid(row=row, column=0, sticky="w", pady=2)
-            lbl_oll_status = tk.Label(self.list_frame, text=ollama_status, font=("Arial", 9, "bold"), bg="#1e1e1e", fg=ollama_color)
+            lbl_oll_status = tk.Label(self.list_frame, text=ollama_status, font=(neon.FONT, 9, "bold"), bg=neon.PANEL, fg=ollama_color)
             lbl_oll_status.grid(row=row, column=1, sticky="w", padx=25, pady=2)
             row += 1
             
@@ -411,27 +372,27 @@ if HAS_TKINTER:
             if ollama_ok:
                 model_ok = self.results["recommended_model_available"]
                 model_status = "✔ Détecté" if model_ok else "⚠ Absent (pull gemma4 recommandé)"
-                model_color = "#03dac6" if model_ok else "#ffb74d"
-                lbl_mod_name = tk.Label(self.list_frame, text="  • Modèle gemma4:latest", font=("Arial", 9), bg="#1e1e1e", fg="#e0e0e0")
+                model_color = neon.BLUE if model_ok else neon.AMBER
+                lbl_mod_name = tk.Label(self.list_frame, text="  • Modèle gemma4:latest", font=(neon.FONT, 9), bg=neon.PANEL, fg=neon.TEXT)
                 lbl_mod_name.grid(row=row, column=0, sticky="w", pady=2)
-                lbl_mod_status = tk.Label(self.list_frame, text=model_status, font=("Arial", 9, "bold"), bg="#1e1e1e", fg=model_color)
+                lbl_mod_status = tk.Label(self.list_frame, text=model_status, font=(neon.FONT, 9, "bold"), bg=neon.PANEL, fg=model_color)
                 lbl_mod_status.grid(row=row, column=1, sticky="w", padx=25, pady=2)
                 row += 1
                 
             # Stable Diffusion
             sd_ok = self.results["stable_diffusion_available"]
             sd_status = "✔ En ligne" if sd_ok else "⚠ Hors ligne (Génération Off)"
-            sd_color = "#03dac6" if sd_ok else "#ffb74d"
-            lbl_sd_name = tk.Label(self.list_frame, text="  • Stable Diffusion (127.0.0.1:7860)", font=("Arial", 9), bg="#1e1e1e", fg="#e0e0e0")
+            sd_color = neon.BLUE if sd_ok else neon.AMBER
+            lbl_sd_name = tk.Label(self.list_frame, text="  • Stable Diffusion (127.0.0.1:7860)", font=(neon.FONT, 9), bg=neon.PANEL, fg=neon.TEXT)
             lbl_sd_name.grid(row=row, column=0, sticky="w", pady=2)
-            lbl_sd_status = tk.Label(self.list_frame, text=sd_status, font=("Arial", 9, "bold"), bg="#1e1e1e", fg=sd_color)
+            lbl_sd_status = tk.Label(self.list_frame, text=sd_status, font=(neon.FONT, 9, "bold"), bg=neon.PANEL, fg=sd_color)
             lbl_sd_status.grid(row=row, column=1, sticky="w", padx=25, pady=2)
             row += 1
             
         def start_installation(self):
             self.btn_install.config(state="disabled")
             self.btn_start.config(state="disabled")
-            self.log_frame.pack(fill="both", expand=True, padx=20, pady=(0, 15))
+            self.log_frame.pack(side="bottom", fill="x", padx=14, pady=(0, 12))
             
             self.write_log("Démarrage de l'installation via pip...\n")
             
@@ -473,7 +434,7 @@ if HAS_TKINTER:
             self.refresh_list_ui()
             
             if self.results["can_start"]:
-                self.btn_start.config(state="normal", bg="#03dac6", fg="#121212")
+                self.btn_start.config(state="normal")
                 
             self.btn_install.pack_forget()
             
@@ -483,7 +444,7 @@ if HAS_TKINTER:
             self.btn_install.config(state="normal")
             
             if self.results["can_start"]:
-                self.btn_start.config(state="normal", bg="#03dac6", fg="#121212")
+                self.btn_start.config(state="normal")
                 
         def start_app(self):
             self.can_proceed = True

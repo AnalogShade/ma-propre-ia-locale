@@ -4,14 +4,21 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from threading import RLock
 
-from config import ASSISTANT_PROFILE_FILE, COMPRESSED_CONTEXT_FILE, CONTEXT_WINDOW, FACTS_FILE, HISTORY_FILE, MAX_HISTORY, USER_PROFILE_FILE
-from memory_rules import ASSISTANT, FACTS, USER, canonical_key, normalize, owner_hints, profile_topics
+from app_data import storage
+from config import (
+    ASSISTANT_PERSPECTIVES_FILE, ASSISTANT_PROFILE_FILE, COMPRESSED_CONTEXT_FILE, CONTEXT_WINDOW,
+    CONVERSATION_EPISODES_FILE, FACTS_FILE, HISTORY_FILE, MAX_HISTORY, USER_PROFILE_FILE,
+)
+from memory_rules import ASSISTANT, EPISODES, FACTS, PERSPECTIVES, USER, canonical_key, normalize, owner_hints, profile_topics
 
 
 _METADATA_KEY = "_memoire"
-_FILES = {USER: USER_PROFILE_FILE, ASSISTANT: ASSISTANT_PROFILE_FILE, FACTS: FACTS_FILE}
+_FILES = {
+    USER: USER_PROFILE_FILE, ASSISTANT: ASSISTANT_PROFILE_FILE, FACTS: FACTS_FILE,
+    PERSPECTIVES: ASSISTANT_PERSPECTIVES_FILE, EPISODES: CONVERSATION_EPISODES_FILE,
+}
+_FACT_SCOPES = (FACTS, PERSPECTIVES, EPISODES)
 
 
 @dataclass(frozen=True)
@@ -34,11 +41,11 @@ class SummaryBatch:
 class MemoryManager:
     """Stocke l’historique et les profils JSON, avec des écritures atomiques par fichier."""
 
-    def __init__(self):
-        self._lock = RLock()
-        self._history_path = Path(HISTORY_FILE).resolve()
-        self._profile_paths = {category: Path(filename).resolve() for category, filename in _FILES.items()}
-        self._legacy_summary_path = Path(COMPRESSED_CONTEXT_FILE).resolve()
+    def __init__(self, *, new_session=False):
+        self._lock = storage.lock
+        self._history_path = Path(HISTORY_FILE)
+        self._profile_paths = {category: Path(filename) for category, filename in _FILES.items()}
+        self._legacy_summary_path = Path(COMPRESSED_CONTEXT_FILE)
         self._summary_path = self._legacy_summary_path.with_suffix(".json")
         self._unreadable = set()
         self._generation = 0
@@ -46,13 +53,16 @@ class MemoryManager:
         self.user_profile = {}
         self.assistant_profile = {}
         self.facts = {}
+        self._conversation_memories = {}
         self._metadata = {}
         self._last_id = 0
         self.load_all()
+        # Les anciens messages restent disponibles pour terminer l’apprentissage en attente.
+        self._session_start = self._last_id if new_session else None
 
     def _load_file(self, path, default):
         try:
-            with path.open(encoding="utf-8") as stream:
+            with storage.path(path).open(encoding="utf-8") as stream:
                 data = json.load(stream)
             if isinstance(data, type(default)):
                 return data
@@ -85,7 +95,7 @@ class MemoryManager:
     def _save_file(self, path, data):
         if path in self._unreadable:
             raise OSError(f"{path.name} est illisible. Sa copie d’origine est conservée.")
-        self._write_file(path, data)
+        self._write_file(storage.path(path, write=True), data)
 
     def load_all(self):
         with self._lock:
@@ -99,9 +109,12 @@ class MemoryManager:
                 self._set_category(category, data)
 
             self._summary = self._load_file(self._summary_path, {})
-            if not self._summary and self._legacy_summary_path.is_file():
+            if not self._summary:
                 try:
-                    self._summary = {"text": self._legacy_summary_path.read_text(encoding="utf-8"), "through": 0}
+                    text = storage.path(self._legacy_summary_path).read_text(encoding="utf-8")
+                    self._summary = {"text": text, "through": 0}
+                except FileNotFoundError:
+                    pass
                 except (OSError, UnicodeError) as exc:
                     print(f"[Mémoire] Ancien résumé illisible ({exc}).")
 
@@ -129,10 +142,14 @@ class MemoryManager:
             self.facts = data
         elif category == USER:
             self.user_profile = data
-        else:
+        elif category == ASSISTANT:
             self.assistant_profile = data
+        else:
+            self._conversation_memories[category] = data
 
     def _data_for(self, category):
+        if category in self._conversation_memories:
+            return self._conversation_memories[category]
         return {USER: self.user_profile, ASSISTANT: self.assistant_profile, FACTS: self.facts}[category]
 
     def sources(self):
@@ -143,21 +160,28 @@ class MemoryManager:
                     key: {
                         "terms": tuple(term for term in record["search_terms"] if isinstance(term, str)),
                         "evidence": record.get("evidence", ""),
+                        "message_id": record.get("message_id", 0),
                     } for key, record in scope.items() if isinstance(record.get("search_terms"), (list, tuple))
                 } for category, scope in self._metadata.items()
             }
             return {
                 USER: dict(self.user_profile), ASSISTANT: dict(self.assistant_profile),
                 "facts": dict(self.facts), "index": index,
+                **{category: dict(data) for category, data in self._conversation_memories.items()},
             }
 
-    def add_message(self, role, content, *, pending_learning=False):
+    def add_message(self, role, content, *, pending_learning=False, learn_with=None):
         """Ajoute un message et retourne son identifiant croissant, stable après redémarrage."""
         with self._lock:
             self._last_id += 1
             row = {"role": role, "content": content, "timestamp": datetime.now().isoformat(), "message_id": self._last_id}
             if pending_learning:
                 row["pending_learning"] = True
+            if learn_with is not None:
+                source = next((item for item in reversed(self.history) if item["message_id"] == learn_with), None)
+                if source is not None and source["role"] == "user":
+                    source["pending_learning"] = True
+                    row["reply_to"] = learn_with
             self.history = [*self.history, row][-MAX_HISTORY:]
             self._save_history()
             return self._last_id
@@ -170,10 +194,21 @@ class MemoryManager:
 
     def next_pending(self, *, exclude=()):
         with self._lock:
-            return next((
-                dict(row) for row in self.history
+            pending = next((
+                row for row in self.history
                 if row.get("pending_learning") and row["message_id"] not in exclude
             ), None)
+            if pending is None:
+                return None
+            visible = list(self._visible_history())
+            message_id = pending["message_id"]
+            if not any(row["message_id"] == message_id for row in visible):
+                # Un ancien tour oublié ne doit pas alimenter un autre souvenir.
+                return {**pending, "content": "", "reply": ""}
+            reply = next((
+                row["content"] for row in visible if row.get("reply_to") == message_id and isinstance(row.get("content"), str)
+            ), "")
+            return {**pending, "reply": reply}
 
     def finish_pending(self, message_id):
         with self._lock:
@@ -233,7 +268,7 @@ class MemoryManager:
                             record["evidence"] = change.evidence
                         else:
                             record.pop("evidence", None)
-                        data[key] = self._fact_value(previous_value, change.value) if category == FACTS else change.value
+                        data[key] = self._fact_value(previous_value, change.value) if category in _FACT_SCOPES else change.value
                     metadata[key] = record
                     committed.append(MemoryChange(category, key, change.value, change.search_terms, change.evidence))
 
@@ -294,18 +329,31 @@ class MemoryManager:
         if context_size is None:
             context_size = CONTEXT_WINDOW
         with self._lock:
-            recent = self.history[-context_size:]
+            session = self._session_history()
+            recent = session[-context_size:]
             if not recent:
                 return []
             first_id = recent[0]["message_id"]
-            return [dict(row) for row in self._visible_history() if row["message_id"] >= first_id]
+            # Si la fenêtre commence par une réponse, inclure son tour dans le filtre d’oubli.
+            start = len(session) - len(recent)
+            while start > 0 and session[start]["role"] != "user":
+                start -= 1
+            return [dict(row) for row in self._visible_history(session[start:]) if row["message_id"] >= first_id]
 
-    def _visible_history(self):
-        hidden_sources = {record.get("hidden_source") for scope in self._metadata.values() for record in scope.values()}
+    def _session_history(self):
+        if self._session_start is None:
+            return self.history
+        return [row for row in self.history if row["message_id"] > self._session_start]
+
+    def _visible_history(self, rows=None):
+        hidden_sources = {
+            record["hidden_source"] for scope in self._metadata.values() for record in scope.values()
+            if isinstance(record.get("hidden_source"), int)
+        }
         user_message_hidden = False
-        for row in self.history:
+        for row in self.history if rows is None else rows:
             role, text, message_id = row["role"], row.get("content"), row["message_id"]
-            visible = message_id not in hidden_sources and (
+            visible = message_id not in hidden_sources and row.get("reply_to") not in hidden_sources and (
                 not isinstance(text, str) or self._visible_text(text, role, message_id)
             )
             if role == "user":
@@ -327,7 +375,8 @@ class MemoryManager:
                 if role == "assistant":
                     # Dans la bouche d’Anna, « mes » désigne Anna et « tes » désigne l’humain.
                     owners = {ASSISTANT if item == USER else USER for item in owners}
-                if category == FACTS or not owners or category in owners:
+                owner = ASSISTANT if category == PERSPECTIVES else category
+                if category in (FACTS, EPISODES) or not owners or owner in owners:
                     return False
         return True
 
@@ -337,6 +386,8 @@ class MemoryManager:
 
     def compressed_context(self):
         with self._lock:
+            if self._session_start is not None and self._summary_cursor() <= self._session_start:
+                return ""
             text = self._summary.get("text", "")
             if not isinstance(text, str):
                 return ""
@@ -347,10 +398,11 @@ class MemoryManager:
     def summary_batch(self, context_size):
         """Sélectionne les messages anciens après le dernier identifiant résumé."""
         with self._lock:
-            older = [row for row in self.history[:-context_size] if row["message_id"] > self._summary_cursor()][:20]
+            session = self._session_history()
+            older = [row for row in session[:-context_size] if row["message_id"] > self._summary_cursor()][:20]
             if len(older) < 5:
                 return None
-            visible = {row["message_id"] for row in self._visible_history()}
+            visible = {row["message_id"] for row in self._visible_history(session)}
             messages = [
                 {"role": row["role"], "content": row["content"][:450]} for row in older
                 if row["role"] in ("user", "assistant") and isinstance(row.get("content"), str)
@@ -369,11 +421,10 @@ class MemoryManager:
     def clear(self):
         """Efface l’historique et son résumé. Les profils et faits durables sont indépendants."""
         with self._lock:
+            paths = (self._history_path, self._legacy_summary_path, self._summary_path)
+            for path in paths:
+                storage.path(path, write=True).unlink(missing_ok=True)
+                self._unreadable.discard(path)
             self._generation += 1
             self.history = []
-            self._history_path.unlink(missing_ok=True)
-            self._unreadable.discard(self._history_path)
-            for path in (self._legacy_summary_path, self._summary_path):
-                path.unlink(missing_ok=True)
-                self._unreadable.discard(path)
             self._summary = {}

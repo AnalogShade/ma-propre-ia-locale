@@ -1,63 +1,60 @@
 import os
-import json
+from app_data import OUTPUT_IMAGES, storage
 from settings_manager import SettingsManager
-from config import SETTINGS_FILE
 
 class ImageSettingsManager:
-    def __init__(self, settings_file=SETTINGS_FILE):
+    def __init__(self, settings_file=None, *, settings=None):
         """
         Initialise le gestionnaire de configuration pour la génération d'images.
         Reçoit le chemin du fichier settings pour la persistance des préférences.
         """
-        self.settings_manager = SettingsManager(settings_file)
-        self.init_defaults()
-
-    def init_defaults(self):
-        """
-        Garantit que les paramètres par défaut pour Stable Diffusion sont présents.
-        """
-        if self.settings_manager.get_setting("sd_api_url") is None:
-            self.settings_manager.set_setting("sd_api_url", "http://127.0.0.1:7860")
-        
-        if self.settings_manager.get_setting("sd_install_dir") is None:
-            self.settings_manager.set_setting("sd_install_dir", "")
-            
-        if self.settings_manager.get_setting("sd_checkpoints_dir") is None:
-            self.settings_manager.set_setting("sd_checkpoints_dir", "")
-            
-        if self.settings_manager.get_setting("sd_selected_checkpoint") is None:
-            self.settings_manager.set_setting("sd_selected_checkpoint", "")
-        
-        if self.settings_manager.get_setting("sd_output_dir") is None:
-            self.settings_manager.set_setting("sd_output_dir", "")
+        self.settings_manager = settings if settings is not None else SettingsManager(settings_file)
 
     # Getters
     @property
     def api_url(self):
-        return self.settings_manager.get_setting("sd_api_url", "http://127.0.0.1:7860")
+        return self.settings_manager.get_setting("sd_api_url") or "http://127.0.0.1:7860"
 
     @property
     def install_dir(self):
-        return self.settings_manager.get_setting("sd_install_dir", "")
+        return self.settings_manager.get_setting("sd_install_dir") or ""
 
     @property
     def checkpoints_dir(self):
-        return self.settings_manager.get_setting("sd_checkpoints_dir", "")
+        return self.settings_manager.get_setting("sd_checkpoints_dir") or ""
 
     @property
     def selected_checkpoint(self):
-        return self.settings_manager.get_setting("sd_selected_checkpoint", "")
+        return self.settings_manager.get_setting("sd_selected_checkpoint") or ""
 
     @property
     def output_dir(self):
-        return self.settings_manager.get_setting("sd_output_dir", "")
+        return str(storage.root / OUTPUT_IMAGES)
+
+    @property
+    def auto_start(self):
+        return self.settings_manager.get_setting("sd_auto_start", True)
+
+    @property
+    def launch_mode(self):
+        return self.settings_manager.get_setting("sd_launch_mode", "on_demand")
+
+    @property
+    def extra_args(self):
+        return self.settings_manager.get_setting("sd_extra_args", "")
 
     # Setters
+    def set_auto_start(self, enabled):
+        self.settings_manager.set_setting("sd_auto_start", bool(enabled))
+
+    def set_launch_mode(self, mode):
+        self.settings_manager.set_setting("sd_launch_mode", mode.strip())
+
+    def set_extra_args(self, args):
+        self.settings_manager.set_setting("sd_extra_args", args.strip())
+
     def set_api_url(self, url):
         self.settings_manager.set_setting("sd_api_url", url.strip())
-
-    def set_output_dir(self, path):
-        self.settings_manager.set_setting("sd_output_dir", path.strip())
 
     def set_install_dir(self, path):
         self.settings_manager.set_setting("sd_install_dir", path.strip())

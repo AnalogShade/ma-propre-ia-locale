@@ -212,8 +212,7 @@ def initialize_auto_start():
     """Vérifie les réglages et démarre automatiquement Ollama si configuré."""
     try:
         from settings_manager import SettingsManager
-        from config import SETTINGS_FILE
-        settings = SettingsManager(SETTINGS_FILE)
+        settings = SettingsManager()
         enable_auto = settings.get_setting("enable_auto_ollama", True)
         if enable_auto:
             proc = start_ollama_if_needed()

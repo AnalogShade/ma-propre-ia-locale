@@ -334,15 +334,14 @@ class STTManager:
             self._maybe_call_all_done()
 
     def _transcribe_audio(self, audio_np, vad_filter: bool = False) -> str:
-        # Les modèles plus grands reçoivent un indice de français québécois.
-        prompt = "Bonjour, c'est le Québec, au Canada." if self.model_name in ("small", "medium", "large-v3") else "Bonjour."
-        segments = self._transcribe_segments(audio_np, initial_prompt=prompt, vad_filter=vad_filter)
+        segments = self._transcribe_segments(audio_np, vad_filter=vad_filter)
         return " ".join(segment.text for segment in segments).strip()
 
     def _transcribe_segments(self, audio_np, **options):
         # Écrêter l'audio pour éviter les distorsions.
+        # Whisper détecte la langue de chaque prise de parole.
         segments, _ = self.model.transcribe(
-            np.clip(audio_np, -1.0, 1.0), beam_size=5, language="fr", **options,
+            np.clip(audio_np, -1.0, 1.0), beam_size=5, **options,
         )
         return segments
 

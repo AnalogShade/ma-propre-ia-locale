@@ -1,48 +1,64 @@
 import sys
-import os
 
-# 1. Démarrage automatique d'Ollama si configuré
-import ollama_manager
-ollama_manager.initialize_auto_start()
+from app_data import storage
 
-# 2. Vérification précoce des dépendances
-try:
-    import dependency_checker
-    is_console = "--console" in sys.argv
-    checker_results = dependency_checker.run_checker(is_console=is_console)
-    if checker_results is None:
-        print("[ANNA] Démarrage annulé en raison de dépendances manquantes.")
-        sys.exit(1)
-except Exception as e:
-    print(f"[ANNA] Erreur lors de la vérification des dépendances : {e}")
-    sys.exit(1)
 
-# 2. Imports sécurisés après la vérification
-from ai_engine import AIEngine
-from memory_manager import MemoryManager
-from config import SETTINGS_FILE, DEFAULT_MODEL_NAME
-from settings_manager import SettingsManager
-from gui import AnnaGUI
+def _run(is_console):
+    if is_console and not storage.writable:
+        print("[ANNA] Ouvrez Anna en mode graphique, puis choisissez « Déplacer mes données… » dans les réglages.")
+        return 1
+
+    import ollama_manager
+    ollama_manager.initialize_auto_start()
+
+    try:
+        import dependency_checker
+        checker_results = dependency_checker.run_checker(is_console=is_console)
+        if checker_results is None:
+            print("[ANNA] Démarrage annulé en raison de dépendances manquantes.")
+            return 1
+    except Exception as exc:
+        print(f"[ANNA] Erreur lors de la vérification des dépendances : {exc}")
+        return 1
+
+    if is_console:
+        from agent_controller import AgentController
+        from console_interface import ConsoleInterface
+
+        controller = AgentController()
+        controller.conversation.resume_learning()
+        try:
+            ConsoleInterface(controller, checker_results).run()
+        finally:
+            controller.conversation.close()
+    else:
+        from gui import AnnaGUI
+
+        AnnaGUI(checker_results=checker_results).run()
+    return 0
 
 
 def main():
-    if "--console" in sys.argv:
-        from agent_controller import AgentController
-        from console_interface import ConsoleInterface
-        
-        ctrl = AgentController()
-        console = ConsoleInterface(ctrl, checker_results)
-        console.run()
-    else:
-        # Initialisation standalone pour la GUI (comportement d'origine préservé à 100%)
-        settings = SettingsManager(SETTINGS_FILE)
-        saved_model = settings.get_setting("selected_model", DEFAULT_MODEL_NAME)
-        
-        engine = AIEngine()
-        engine.model = saved_model
-        
-        memory = MemoryManager()
-        AnnaGUI(engine, memory, checker_results).run()
+    is_console = "--console" in sys.argv
+    try:
+        with storage.application_lock():
+            storage.check_available()
+            return _run(is_console)
+    except OSError as exc:
+        if is_console:
+            print(f"[ANNA] {exc}")
+        else:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                messagebox.showerror("Données d’Anna", str(exc), parent=root)
+            finally:
+                root.destroy()
+        return 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

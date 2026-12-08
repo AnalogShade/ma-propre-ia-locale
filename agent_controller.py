@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from config import SETTINGS_FILE, DEFAULT_MODEL_NAME, SELECTIVE_MEMORY_OBSERVATION
+from config import DEFAULT_MODEL_NAME, SELECTIVE_MEMORY_OBSERVATION, SYSTEM_PROMPT, SYSTEM_PROMPT_CODE, SYSTEM_PROMPT_WORKSPACE
 from conversation_memory import ConversationMemory
 from memory_rules import FACTS, USER, should_learn
 from settings_manager import SettingsManager
@@ -27,14 +27,14 @@ class AgentController:
         - Exécuteur de commandes (CommandRunner)
         """
         # 1. Chargement et configuration des réglages
-        self.settings = SettingsManager(SETTINGS_FILE)
+        self.settings = SettingsManager()
         saved_model = self.settings.get_setting("selected_model", DEFAULT_MODEL_NAME)
         
         # 2. Initialisation des gestionnaires métiers
         self.engine = AIEngine()
         self.engine.model = saved_model
         
-        self.memory = MemoryManager()
+        self.memory = MemoryManager(new_session=True)
         self.files = FileManager()
         
         self.router = IntentRouter()
@@ -45,7 +45,7 @@ class AgentController:
         self.command_runner = CommandRunner(self)
         
         # 3. Initialisation du gestionnaire de génération d'images (MVC)
-        self.image_manager = ImageGenerationManager(self.engine)
+        self.image_manager = ImageGenerationManager(self.engine, settings=self.settings)
 
     def detect_working_mode(self, user_input, intent_action, semantic_intent=None):
         """
@@ -211,13 +211,16 @@ class AgentController:
                 response = asyncio.run(self.conversation.explicit_reply(turn))
                 self.memory.add_message("assistant", response)
                 return {"type": "ai_response", "content": response}
-            return self._respond_to_message(
-                turn, images, chunk_callback, status_callback, on_start_callback, sys_trace_callback,
-            )
+            original_system_prompt = self.engine.system_prompt
+            try:
+                return self._respond_to_message(
+                    turn, images, chunk_callback, status_callback, on_start_callback, sys_trace_callback,
+                )
+            finally:
+                self.engine.system_prompt = original_system_prompt
 
     def _respond_to_message(self, turn, images, chunk_callback, status_callback, on_start_callback, sys_trace_callback):
         user_input = turn.message
-        original_system_prompt = self.engine.system_prompt
         plan_text = ""
 
         if sys_trace_callback:
@@ -233,6 +236,7 @@ class AgentController:
         if sys_trace_callback:
             sys_trace_callback("[Routage] Analyse de l'intention sémantique via IntentRouter...")
         intent_result = self.router.process_intent(user_input, self.files, sys_trace_callback=sys_trace_callback)
+        web_request = intent_result.get("web_request")
         if sys_trace_callback:
             sys_trace_callback(f"[Routage] Action d'intention : {intent_result.get('action')}")
             
@@ -250,7 +254,7 @@ class AgentController:
             }
 
         # Couche de sécurité additive (fallback) pour la résolution de fichiers implicites
-        if intent_result.get("action") == "none" and self.files.working_dir:
+        if intent_result.get("action") == "none" and self.files.working_dir and not web_request:
             if sys_trace_callback:
                 sys_trace_callback("[Sécurité] Scan récursif des fichiers disponibles du projet...")
             available_files = self.files.get_available_files()
@@ -346,6 +350,9 @@ class AgentController:
         intent_action = intent_result.get("action") if isinstance(intent_result, dict) else None
         semantic_intent = intent_result.get("semantic_intent") if isinstance(intent_result, dict) else None
         active_mode, mode_reason = self.detect_working_mode(user_input, intent_action, semantic_intent=semantic_intent)
+        workspace_chat = active_mode == "CHAT" and (
+            semantic_intent in ("WORKSPACE_QUERY", "COMMAND_EXECUTION") or intent_action == "load_context"
+        )
         
         # Inhiber le planning_agent sauf si CODE_MODIFICATION (ou fallback legacy)
         enable_planning = (semantic_intent == "CODE_MODIFICATION" or semantic_intent is None)
@@ -433,7 +440,7 @@ class AgentController:
         else:
             pruning_report = (
                 f"\n[DIAGNOSTIC ADAPTATIF - PHASE 2 - CONSERVATION DU CONTEXTE (Mode CHAT)]\n"
-                f"  - Instructions système : Complètes (SYSTEM_PROMPT standard avec avatar).\n"
+                f"  - Instructions système : {'Dialogue et opérations de projet' if workspace_chat else 'Dialogue'}.\n"
                 f"  - Personnalité d'Anna (assistant_profile) : CONSERVÉE.\n"
                 f"  - Contexte compressé : CONSERVÉ ({len(compressed_context)} caractères).\n"
                 f"  - Fichiers projet chargés : Transmis NUMÉROTÉS.\n"
@@ -446,7 +453,6 @@ class AgentController:
             sys_trace_callback(pruning_report)
 
         # Configurer le prompt système à utiliser temporairement pour le moteur LLM
-        from config import SYSTEM_PROMPT_CODE
         if active_mode == "CODE":
             self.engine.system_prompt = SYSTEM_PROMPT_CODE
             
@@ -488,6 +494,8 @@ class AgentController:
             else:
                 if sys_trace_callback:
                     sys_trace_callback("[Planning Agent] Contourné pour cette intention (Pas de modification demandée).")
+        elif workspace_chat and self.engine.system_prompt == SYSTEM_PROMPT:
+            self.engine.system_prompt = SYSTEM_PROMPT_WORKSPACE
 
         # Dimensionnement et diagnostic du prompt final
         sys_prompt_base = self.engine.system_prompt.strip().format(name=assistant_name)
@@ -530,10 +538,10 @@ class AgentController:
                 chunk_callback=chunk_callback,
                 status_callback=status_callback,
                 on_start_callback=on_start_callback,
-                ollama_diagnostics=first_ollama_diag
+                ollama_diagnostics=first_ollama_diag,
+                web_request=web_request if active_mode == "CHAT" and not workspace_chat else None,
             )
         except Exception as e:
-            self.engine.system_prompt = original_system_prompt
             import httpx
             if isinstance(e, httpx.TimeoutException) or "timeout" in str(e).lower():
                 user_name = self.memory.user_profile.get("prénom", "Louis")
@@ -556,7 +564,6 @@ class AgentController:
             status_callback("Finalisation...")
             
         if not response:
-            self.engine.system_prompt = original_system_prompt
             user_name = self.memory.user_profile.get("prénom", "Louis")
             
             exception_str = first_ollama_diag.get("exception", "") if first_ollama_diag else ""
@@ -579,12 +586,7 @@ class AgentController:
             }
             
         # Nettoyage des balises de trace <think>...</think> pour l'historique, le TTS et les diffs
-        clean_response = response
-        if "<think>" in response:
-            import re
-            clean_response = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL)
-            if "<think>" in clean_response:
-                clean_response = clean_response.split("<think>", 1)[0]
+        clean_response = AIEngine.strip_thinking(response)
                 
         # Protection contre les réponses vides (coupure pendant la réflexion)
         if not clean_response.strip():
@@ -628,8 +630,12 @@ class AgentController:
             "incomplete_blocks": [],
             "rejected_blocks": []
         }
-        create_blocks = self.editor.parse_create_blocks(clean_response, diagnostics=first_diag)
-        edit_blocks = self.editor.parse_search_replace_blocks(clean_response, working_dir=self.files.working_dir, diagnostics=first_diag)
+        web_answer = first_ollama_diag.get("web_research", False)
+        create_blocks = []
+        edit_blocks = []
+        if not web_answer:
+            create_blocks = self.editor.parse_create_blocks(clean_response, diagnostics=first_diag)
+            edit_blocks = self.editor.parse_search_replace_blocks(clean_response, working_dir=self.files.working_dir, diagnostics=first_diag)
         
         diag_data["raw_markers_file"] = first_diag["raw_markers_file"]
         diag_data["raw_markers_search"] = first_diag["raw_markers_search"]
@@ -844,7 +850,7 @@ class AgentController:
             sys_trace_callback(report_str)
 
         # Détection des propositions de commandes système
-        command_blocks = self.command_runner.parse_command_blocks(clean_response)
+        command_blocks = [] if web_answer else self.command_runner.parse_command_blocks(clean_response)
         for block in command_blocks:
             is_valid, err_msg = self.command_runner.validate_command(block["command"], self.files.working_dir)
             block["invalid"] = not is_valid
@@ -855,8 +861,20 @@ class AgentController:
             status = "INVALID" if block.get("invalid") else "VALID"
             print(f"  [COMMAND VALIDATION] Commande '{block['command']}' - Statut : {status}")
 
-        # Enregistrement de la réponse propre (et corrigée le cas échéant) dans l'historique (sans le plan pour ne pas polluer l'historique de chat)
-        self.memory.add_message("assistant", clean_response)
+        # Anti-pollution de la mémoire conversationnelle (Invariant du 3 juillet) :
+        # Condensation des gros blocs de code techniques pour préserver un historique conversationnel léger et humain
+        import re
+        history_response = re.sub(r"<<<<<<< SEARCH.*?>>>>>>> REPLACE", "[Proposition de modification de code]", clean_response, flags=re.DOTALL)
+        history_response = re.sub(r"<<<<<<< CREATE.*?>>>>>>> CREATE", "[Proposition de création de fichier]", history_response, flags=re.DOTALL)
+        history_response = re.sub(r"<<<<<<< EXECUTE_COMMAND.*?>>>>>>> EXECUTE_COMMAND", "[Proposition d'exécution de commande]", history_response, flags=re.DOTALL).strip()
+        if not history_response:
+            history_response = "[Action technique proposée]"
+
+        # Enregistrement de la réponse condensée dans l'historique conversationnel
+        if active_mode == "CHAT" and not workspace_chat and not (create_blocks or edit_blocks or command_blocks):
+            self.conversation.record_reply(turn, history_response)
+        else:
+            self.memory.add_message("assistant", history_response)
         
         # Préfixer le plan à la réponse finale affichée dans le chat / console
         clean_response_with_plan = clean_response
@@ -871,9 +889,7 @@ class AgentController:
         except Exception as e:
             print(f"[CONTROLLER WARNING] Échec de la détection d'émotion : {e}")
             
-        self.engine.system_prompt = original_system_prompt
-        
-        # Phase 2 : Enregistrement de la session unitaire dans .anna/changes_session.json
+        # Phase 2 : Enregistrement de la session unitaire dans le dossier de données
         if self.files.working_dir and (create_blocks or edit_blocks):
             self.editor.start_session(self.files.working_dir, create_blocks, edit_blocks)
             

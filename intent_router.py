@@ -2,14 +2,29 @@ import json
 import time
 import ollama
 from config import DEFAULT_MODEL_NAME
+from settings_manager import SettingsManager
+from web_research import WEB_ROUTING_RULES, WebRequest, chat_without_thinking
 
 class IntentRouter:
     def __init__(self):
         self.model = DEFAULT_MODEL_NAME
+        self.keep_alive_options = {}
 
     def get_file_intent(self, user_input, sys_trace_callback=None):
+        settings = SettingsManager()
+        web_allowed = settings.get_conversation_preferences().web_access
+        web_instructions = ""
+        if web_allowed:
+            web_instructions = (
+                "\n" + WEB_ROUTING_RULES + "\n"
+                'Pour une demande de recherche ou de lecture sur le Web, renvoie "action": "none", '
+                '"semantic_intent": "CHAT" et "web": {"action": "search" ou "open", "target": "..."}. '
+                "Une recherche d'information publique relève du Web même si elle concerne un sujet technique. "
+                "Garde le routage habituel pour les opérations sur le projet local. "
+                "Omets le champ web si tu choisis none pour le Web.\n"
+            )
         prompt = f"""Analyse le message de l'utilisateur pour détecter s'il demande une opération sur un répertoire ou fait référence à un ou plusieurs fichiers (pour les lire, les analyser, les ouvrir ou les modifier).
-Réponds UNIQUEMENT avec un objet JSON valide contenant "action" et "semantic_intent".
+Réponds UNIQUEMENT avec un objet JSON valide contenant au minimum "action" et "semantic_intent".
 
 Intentions sémantiques possibles ("semantic_intent") :
 1. "WORKSPACE_QUERY" : Consulter la structure, lister les fichiers du dossier, voir l'arborescence.
@@ -36,8 +51,8 @@ EXEMPLES :
 - "Ajoute un bouton dans gui.py" -> {{"action": "load_context", "targets": ["gui.py"], "semantic_intent": "CODE_MODIFICATION"}}
 - "Lance les tests" -> {{"action": "none", "semantic_intent": "COMMAND_EXECUTION"}}
 - "Comment vas-tu ?" -> {{"action": "none", "semantic_intent": "CHAT"}}
-
-Message : "{user_input}"
+{web_instructions}
+Message : {json.dumps(user_input, ensure_ascii=False)}
 JSON :"""
 
         raw_content = ""
@@ -47,15 +62,23 @@ JSON :"""
         try:
             # Charger la configuration globale du contexte
             from config import DEFAULT_MODEL_CONTEXT_SIZE
-            active_ctx = DEFAULT_MODEL_CONTEXT_SIZE
-            try:
-                from settings_manager import SettingsManager
-                settings = SettingsManager()
-                active_ctx = settings.get_setting("model_context_size", DEFAULT_MODEL_CONTEXT_SIZE)
-            except Exception:
-                pass
-            options = {"num_ctx": active_ctx}
-            response = ollama.chat(model=self.model, messages=[{'role': 'user', 'content': prompt}], options=options)
+            active_ctx = settings.get_setting("model_context_size", DEFAULT_MODEL_CONTEXT_SIZE)
+            request = {
+                "model": self.model, "messages": [{"role": "user", "content": prompt}],
+                "options": {"num_ctx": active_ctx}, **self.keep_alive_options,
+            }
+            if web_allowed:
+                request["options"]["temperature"] = 0
+                try:
+                    response = chat_without_thinking(ollama.chat, format="json", **request)
+                except ollama.ResponseError as exc:
+                    if exc.status_code not in (400, 422, 501):
+                        raise
+                    # Certains serveurs ou modèles ne prennent pas en charge le format structuré.
+                    request["options"].pop("temperature", None)
+                    response = ollama.chat(**request)
+            else:
+                response = ollama.chat(**request)
             duration = time.time() - start_time
             raw_content = response['message']['content'].strip()
             
@@ -104,6 +127,13 @@ JSON :"""
             data['path_raw'] = path_raw
             if 'semantic_intent' not in data:
                 data['semantic_intent'] = "CHAT"
+
+            web_decision = data.pop("web", None)
+            data.pop("web_request", None)
+            if web_allowed and action == "none" and data["semantic_intent"] == "CHAT":
+                web_request = WebRequest.from_decision(web_decision, user_input)
+                if web_request:
+                    data["web_request"] = web_request
                 
             print(f"  [DEBUG ROUTER] Intent détecté : {action} | Sémantique : {data['semantic_intent']}")
             if path_raw:
@@ -173,7 +203,9 @@ JSON :"""
             except Exception:
                 pass
             options = {"num_ctx": active_ctx}
-            response = ollama.chat(model=self.model, messages=[{'role': 'user', 'content': prompt}], options=options)
+            response = ollama.chat(
+                model=self.model, messages=[{'role': 'user', 'content': prompt}], options=options, **self.keep_alive_options,
+            )
             duration = time.time() - start_time
             raw_content = response['message']['content'].strip()
             
@@ -236,12 +268,6 @@ JSON :"""
         Analyse l'intention via LLM et exécute l'action appropriée via le file_manager.
         Retourne un dictionnaire structuré et standardisé pour l'interface appelante.
         """
-        # Garde-fou 0 : Messages courts et conversationnels évidents (pour éviter l'appel LLM)
-        clean_input = user_input.lower().strip()
-        blacklist = ["?", "??", "ca va?", "ça va?", "salut", "bonjour", "allo", "ok", "d'accord"]
-        if clean_input in blacklist:
-            return {"handled": False, "action": "none", "message": "", "system_context": ""}
-
         intent = self.get_file_intent(user_input, sys_trace_callback=sys_trace_callback)
         action = intent.get("action", "none")
         path_raw = intent.get("path_raw")
@@ -269,6 +295,8 @@ JSON :"""
         }
 
         if action == "none":
+            if isinstance(intent.get("web_request"), WebRequest):
+                result["web_request"] = intent["web_request"]
             return result
 
         success = False

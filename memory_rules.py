@@ -6,7 +6,9 @@ from dataclasses import dataclass
 USER = "user_profile"
 ASSISTANT = "assistant_profile"
 FACTS = "long_term_facts"
-MEMORY_CATEGORIES = (USER, ASSISTANT, FACTS)
+PERSPECTIVES = "assistant_perspectives"
+EPISODES = "conversation_episodes"
+MEMORY_CATEGORIES = (USER, ASSISTANT, FACTS, PERSPECTIVES, EPISODES)
 
 
 def normalize(text: str) -> str:
@@ -149,8 +151,17 @@ _TRIVIAL = {
 }
 
 
-def should_learn(text: str) -> bool:
-    """Évite des appels pour les salutations, questions seules et textes fournis comme exemples."""
+def expresses_perspective(text: str) -> bool:
+    return bool(re.search(
+        r"\b(?:j (?:aime|adore|apprecie|ai un faible|ai tendance|y vois)|"
+        r"je (?:prefere|choisirais|penche|reviens|trouve|pense|crois|deteste)|"
+        r"ce qui m (?:attire|interesse|intrigue|plait|touche)|me (?:plait|parle|touche|intrigue)|pour moi)\b",
+        normalize(text),
+    ))
+
+
+def should_learn(text: str, *, reply: str = "") -> bool:
+    """Les questions seules comptent si la réponse peut contenir un goût ou un point de vue."""
     plain = normalize(text)
     if len(plain.split()) < 2 or plain in _TRIVIAL or text.lstrip().startswith(("/", "```", '"', '«', '“')):
         return False
@@ -162,7 +173,7 @@ def should_learn(text: str) -> bool:
         has_statement = re.search(r"[.!]\s+\S", text) or (
             re.match(r"^(?:je|j|mon|ma|mes|ton|ta|tes)\b", plain) and re.search(r"[,;]\s+\S", text)
         )
-        return bool(has_statement)
+        return bool(has_statement) or expresses_perspective(reply)
     return True
 
 
@@ -202,6 +213,14 @@ def personal_evidence(evidence: str, category: str, key: str, assistant_name: st
 def incidental_evidence(evidence: str) -> bool:
     """Écarte les anecdotes sur des tiers et les états passagers en apprentissage automatique."""
     plain = normalize(evidence)
+    clock_text = normalize(re.sub(r"(?<=\d):(?=\d)", " h ", evidence)) if ":" in evidence else plain
+    if re.fullmatch(
+        r"(?:il est|on est|nous sommes|c est) (?:(?:deja|encore|actuellement) )?"
+        r"(?:(?:le )?(?:matin|soir|midi|minuit|tard|tot)|(?:l )?apres midi|"
+        r"\d{1,2} ?(?:h|heures?)(?: ?\d{1,2})?)(?: ici| chez moi)?",
+        clock_text,
+    ):
+        return True
     if re.match(r"^(?:ma|mon|mes|le|la|un|une) (?:voisins?|voisines?|collegues?|connaissances?)\b", plain):
         return not re.search(r"\b(?:projet|responsable|equipe|mandat|livraison)\b", plain)
     fleeting = re.search(r"\b(?:hier|aujourd hui|ce matin|ce soir|cet apres midi|en ce moment)\b", plain)

@@ -1,5 +1,8 @@
+import json
 import os
 from pathlib import Path
+
+from app_data import storage
 
 class CodeEditor:
     def __init__(self):
@@ -596,9 +599,29 @@ class CodeEditor:
             # Vérifier si le dossier parent existe, sinon le créer
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
             
-            # Écrire le fichier
-            with open(resolved_path, 'w', encoding='utf-8') as f:
-                f.write(content)
+            # Écriture atomique sécurisée avec backup préalable si le fichier existait déjà
+            had_previous = resolved_path.exists()
+            if had_previous:
+                self._create_backup(resolved_path)
+
+            tmp_path = resolved_path.with_name(f".{resolved_path.name}.tmp")
+            try:
+                with open(tmp_path, 'w', encoding='utf-8', newline='') as f:
+                    f.write(content)
+                import os
+                os.replace(tmp_path, resolved_path)
+                if had_previous:
+                    self._delete_backup(resolved_path)
+            except Exception as write_err:
+                if tmp_path.exists():
+                    try:
+                        import os
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+                if had_previous:
+                    self._restore_backup(resolved_path)
+                return False, f"Erreur lors de l'écriture sécurisée : {write_err}"
                 
             return True, f"Le fichier '{resolved_path.name}' a été créé avec succès."
             
@@ -607,23 +630,12 @@ class CodeEditor:
 
     def start_session(self, working_dir, create_blocks, edit_blocks):
         """
-        Démarre une nouvelle session d'édition et l'enregistre dans .anna/changes_session.json.
+        Enregistre la session d’édition dans le dossier de données d’Anna.
         """
         if not working_dir:
             return
             
-        import json
         import time
-        from pathlib import Path
-        
-        anna_dir = Path(working_dir) / ".anna"
-        try:
-            anna_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            print(f"  [DEBUG EDITOR] Impossible de créer le répertoire .anna : {e}")
-            return
-            
-        session_file = anna_dir / "changes_session.json"
         
         # Obtenir un identifiant de session unique basé sur le temps
         session_id = f"session_{int(time.time())}"
@@ -665,8 +677,11 @@ class CodeEditor:
         }
         
         try:
-            with open(session_file, 'w', encoding='utf-8', newline='') as f:
-                json.dump(session_data, f, ensure_ascii=False, indent=2)
+            with storage.lock:
+                session_file = storage.path(storage.session_name(working_dir), write=True)
+                session_file.parent.mkdir(parents=True, exist_ok=True)
+                with session_file.open('w', encoding='utf-8', newline='') as f:
+                    json.dump(session_data, f, ensure_ascii=False, indent=2)
             print(f"  [SESSION] Session {session_id} créée dans {session_file}")
         except Exception as e:
             print(f"  [DEBUG EDITOR] Erreur lors de l'écriture du fichier de session : {e}")
@@ -678,33 +693,27 @@ class CodeEditor:
         if not working_dir:
             return False
             
-        import json
-        from pathlib import Path
-        
-        session_file = Path(working_dir) / ".anna" / "changes_session.json"
-        if not session_file.exists():
-            return False
-            
         try:
-            with open(session_file, 'r', encoding='utf-8', newline='') as f:
-                session_data = json.load(f)
-                
-            modified = False
-            for file_path, file_info in session_data.get("files", {}).items():
-                for change in file_info.get("changes", []):
-                    if change.get("change_id") == change_id:
+            with storage.lock:
+                session_file = storage.path(storage.session_name(working_dir), write=True)
+                source = session_file
+                if not source.exists() and Path(working_dir).resolve() != storage.project:
+                    source = Path(working_dir) / ".anna" / "changes_session.json"
+                if not source.exists():
+                    return False
+                with source.open(encoding='utf-8') as f:
+                    session_data = json.load(f)
+                for file_info in session_data.get("files", {}).values():
+                    for change in file_info.get("changes", []):
+                        if change.get("change_id") != change_id:
+                            continue
                         change["state"] = state
                         if error_message is not None:
                             change["error_message"] = error_message
-                        modified = True
-                        break
-                if modified:
-                    break
-                    
-            if modified:
-                with open(session_file, 'w', encoding='utf-8', newline='') as f:
-                    json.dump(session_data, f, ensure_ascii=False, indent=2)
-                return True
+                        session_file.parent.mkdir(parents=True, exist_ok=True)
+                        with session_file.open('w', encoding='utf-8', newline='') as f:
+                            json.dump(session_data, f, ensure_ascii=False, indent=2)
+                        return True
             return False
         except Exception as e:
             print(f"  [DEBUG EDITOR] Erreur lors de la mise à jour de la session : {e}")

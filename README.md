@@ -39,8 +39,8 @@ L'objectif principal d'Anna est de rendre l'IA avancée accessible à tous, sans
 * **Modulaire** : Elle s'adapte à vos ressources matérielles en activant ou désactivant ses modules selon ce qui est installé sur votre PC.
 
 ### 🛡️ Nos principes fondamentaux
-* **100% Locale** : Tout s'exécute sur votre machine. Vos données de discussion, vos images et vos fichiers ne transitent jamais par des serveurs tiers.
-* **Confidentialité absolue** : Pas de pistage, pas de collecte de données, respect total de votre vie privée.
+* **Traitement local**. Les modèles installés, les images, les fichiers et l'historique sont traités sur votre machine. Quand l'accès au Web est activé, les moteurs et les sites consultés reçoivent les requêtes nécessaires à la recherche.
+* **Accès Web configurable**. Vous contrôlez la recherche et la consultation de sites depuis les réglages de conversation.
 * **Open Source** : Le code est transparent, auditable et ouvert aux contributions pour grandir grâce à la communauté.
 * **Résilience** : Pas de plantage si un composant externe (comme un micro ou un GPU puissant) est absent. Anna s'adapte !
 
@@ -51,15 +51,41 @@ L'objectif principal d'Anna est de rendre l'IA avancée accessible à tous, sans
 Voici ce qu'Anna est capable de faire aujourd'hui :
 
 * **💬 Conversation naturelle et intelligente** : Dialogue fluide et contextuel avec des modèles d'IA locaux.
+* **🌐 Recherche Web et lecture de pages**. Anna décide quand chercher une information actuelle ou incertaine, peut ouvrir une URL publique et joint les liens des sources dans ses réponses écrites.
 * **🎙️ Reconnaissance vocale (STT - Speech-to-Text)** : Parlez à Anna avec votre micro (propulsé localement par Whisper).
 * **🗣️ Synthèse vocale (TTS - Text-to-Speech)** : Anna lit ses réponses à haute voix avec une intonation naturelle (propulsé localement par Piper TTS).
 * Le bouton **Conversation vocale** lance un échange bidirectionnel avec Whisper Small, Ollama et la voix Piper sélectionnée. Anna continue d’écouter pendant qu’elle parle. Reprenez la parole pour couper sa réponse. WebRTC filtre l’écho de sa voix localement. Le bouton **Interrompre** permet aussi de couper une réponse, et **Terminer le direct** ferme le micro.
-  Les entrées `[DIRECT AUDIO]` de `data/diagnostic.log` indiquent quand la parole est confirmée, quand une coupure survient et si Whisper a accepté la transcription. Elles contiennent des mesures et des décisions de détection.
+  Les entrées `[DIRECT AUDIO]` de `diagnostic.log`, dans le dossier de données d’Anna, indiquent quand la parole est confirmée, quand une coupure survient et si Whisper a accepté la transcription. Elles contiennent des mesures et des décisions de détection.
+* Dans le menu **Réglages → Conversation**, la préférence de dialogue permet de personnaliser le ton et la longueur des réponses. Le rythme adaptatif peut ajuster le débit et les pauses entre les phrases en conversation vocale. Ces choix sont facultatifs et enregistrés localement.
 * **📂 Gestion et édition de fichiers** : Anna peut analyser, modifier ou créer des fichiers de code ou de texte dans son dossier de travail, sous votre validation.
 * **👁️ Support multimodal (Vision)** : Capacité d'analyser des images et d'en décrire le contenu (avec des modèles compatibles).
 * **🎨 Génération d'images** : Création d'illustrations à partir de vos descriptions textuelles (via Stable Diffusion).
 * **⚙️ Vérification automatique des dépendances** : Un outil intelligent s'occupe de valider votre environnement au démarrage.
 * **📉 Mode dégradé adaptatif** : L'application désactive proprement les fonctionnalités associées aux composants matériels ou logiciels manquants sans bloquer le lancement global.
+
+### Rechercher sur le Web et consulter l’heure locale
+
+La recherche est activée par défaut dans la conversation écrite et vocale avec un modèle Ollama installé sur votre PC. Vous pouvez la désactiver dans **Réglages de l’application → Conversation… → Autoriser la recherche et la lecture de pages Web**.
+
+Le modèle interprète votre demande dans la langue que vous utilisez. Il décide s’il a besoin d’une source et lance aussi la recherche quand vous la demandez explicitement, même s’il connaît la réponse. Essayez « Quelle est la dernière version stable de Firefox ? », « Look up the capital of Canada online » ou « Résume https://www.python.org/about/ ». Pour la date et l’heure locales, Anna utilise l’horloge et le fuseau du système.
+
+Le modèle choisit les mots-clés et la langue de la requête sur le PC. Anna envoie la requête au formulaire HTML public de DuckDuckGo et essaie la page de recherche Bing quand DuckDuckGo ne fournit aucun résultat exploitable. Elle extrait ensuite le texte des pages avec Beautiful Soup, sur votre machine et sans clé d’API. Les pages publiques en HTML ou en texte brut sont prises en charge. Les sites dont le contenu dépend de JavaScript, d’un compte ou d’un abonnement peuvent fournir un texte incomplet. [DuckDuckGo HTML](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) · [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/)
+
+En vocal et en dictée, Whisper détecte la langue parlée. La prononciation de la réponse dépend de la voix Piper sélectionnée. [faster-whisper](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py)
+
+Les index de recherche sont ceux des moteurs publics. Pour un autre mode de déploiement, SearXNG permet d’héberger un métamoteur sur votre machine et YaCy peut constituer votre propre index des sites explorés. [SearXNG](https://docs.searxng.org/) · [YaCy](https://yacy.net/)
+
+### Déplacer les données personnelles d’Anna
+
+Anna regroupe l’historique, les profils, les souvenirs, les réglages, les pièces jointes et les images générées dans un dossier distinct du code. Sous Windows, une nouvelle installation utilise par défaut `%LOCALAPPDATA%\Projet Anna\data`.
+
+Chaque ouverture commence une nouvelle conversation. Les anciens messages restent dans l’historique local, qui conserve jusqu’à 100 messages et se renouvelle au fil des échanges. Anna peut terminer en arrière-plan l’examen des tours en attente et rappeler les souvenirs durables pertinents. La compression résume les échanges plus anciens de la conversation en cours lorsqu’elle est activée dans les réglages. La commande `/clear` efface l’historique et son résumé local. Les profils et les souvenirs durables sont conservés.
+
+Si Anna détecte des données d’une ancienne version, ouvrez **Réglages de l’application → Déplacer mes données…** pour retrouver vos souvenirs. Sélectionnez un dossier vide ou créez-en un avec le nom de votre choix. Anna vérifie le contenu de toutes les copies et enregistre le nouvel emplacement avant de retirer les fichiers d’origine. Le même bouton sert à déplacer le dossier de nouveau. En cas d’interruption, revenez dans les réglages pour reprendre le déplacement ou terminer le nettoyage. Si une copie attendue manque ou diffère, Anna suspend le nettoyage et conserve les originaux encore présents.
+
+Vous pouvez modifier vos préférences avant le déplacement. Anna les enregistre hors du dépôt et les transfère avec vos données.
+
+Si d’anciennes données ont déjà été commitées, elles restent dans l’historique Git après le déplacement.
 
 ---
 
@@ -178,7 +204,7 @@ Pour vous aider à naviguer dans le code, voici une description simplifiée des 
 
 Vous souhaitez contribuer à l'amélioration d'Anna ? Votre aide est la bienvenue ! 💖
 
-* **Signaler un bug** : Si vous rencontrez un dysfonctionnement, vous pouvez ouvrir une *Issue* sur GitHub pour le signaler en décrivant précisément le problème (et en joignant le fichier de diagnostic `data/diagnostic.log` si disponible).
+* **Signaler un bug** : Si vous rencontrez un dysfonctionnement, vous pouvez ouvrir une *Issue* sur GitHub. Si vous partagez un extrait de `diagnostic.log` depuis le dossier de données d’Anna, vérifiez qu’il ne contient aucun détail personnel.
 * **Proposer une amélioration** : Si vous souhaitez proposer des modifications de code ou ajouter une fonctionnalité, vous pouvez soumettre vos modifications en ouvrant une *Pull Request*.
 
 ---

@@ -7,28 +7,21 @@ def test_emotions():
     test_cases = {
         "C'est vraiment drôle haha !": "amused",
         "Je suis tellement contente de te voir !": "happy",
+        "Bonjour, je suis content de te voir.": "happy",
+        "Ça me fait vraiment plaisir de te voir aussi !": "happy",
         "Wow, c'est une surprise incroyable !": "surprised",
         "C'est intéressant, je vais y réfléchir.": "thoughtful",
         "Je suis désolée, c'est triste.": "sad",
+        "Oh, je suis super triste que tu partes.": "sad",
         "J'ai un peu peur, je suis stressée.": "worried",
-        "Le ciel est bleu aujourd'hui.": "neutral"
+        "Le ciel est bleu aujourd'hui.": "neutral",
+        "Je peux écrire un texte cohérent.": "neutral",
+        "Le supermarché est au coin de la rue.": "neutral",
+        "": "neutral",
     }
-    
-    print("--- Test du Système d'Émotions ---")
-    all_passed = True
     for text, expected in test_cases.items():
         detected = emotion_manager.detect_emotion(text)
-        status = "PASS" if detected == expected else f"FAIL (Got: {detected})"
-        print(f"Texte: {text}")
-        print(f"Attendu: {expected} | Détecté: {detected} -> {status}")
-        if detected != expected:
-            all_passed = False
-        print("-" * 30)
-    
-    if all_passed:
-        print("Tous les tests ont réussi !")
-    else:
-        print("Certains tests ont échoué.")
+        assert detected == expected, text
 
 if __name__ == "__main__":
     test_emotions()

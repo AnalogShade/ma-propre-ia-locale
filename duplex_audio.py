@@ -7,7 +7,7 @@ import threading
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 import numpy as np
 import sounddevice as sd
@@ -46,7 +46,8 @@ class _PlaybackFrame:
 class DuplexAudio:
     """Maintient le même flux d'entrée et de sortie pendant toute une session."""
 
-    def __init__(self):
+    def __init__(self, get_volume: Callable[[], float] = lambda: 1.0):
+        self._get_volume = get_volume
         self._capture: queue.Queue[tuple[bytes, bytes]] = queue.Queue(maxsize=40)
         self._playback: queue.Queue[_PlaybackFrame] = queue.Queue(maxsize=16)
         self._closed = threading.Event()
@@ -122,6 +123,15 @@ class DuplexAudio:
             if block.pcm is not None:
                 rendered = block.pcm
                 break
+
+        # Appliquer le volume courant même aux blocs déjà en file.
+        if rendered != _SILENCE:
+            volume = self._get_volume()
+            if volume == 0.0:
+                rendered = _SILENCE
+            elif volume != 1.0:
+                samples = np.frombuffer(rendered, dtype=np.int16)
+                rendered = np.clip(samples * volume, -32768, 32767).astype(np.int16).tobytes()
 
         outdata[:] = rendered
         # La référence contient le PCM réellement soumis à la sortie, même après une coupure.
@@ -205,12 +215,12 @@ class DuplexAudio:
                 break
         return score, delay_ms if score >= _ECHO_SIMILARITY_LIMIT else None
 
-    def write(self, samples: np.ndarray, sample_rate: int, volume: float, cancelled: threading.Event) -> bool:
+    def write(self, samples: np.ndarray, sample_rate: int, cancelled: threading.Event) -> bool:
         """Alimente la sortie avec une file courte pour pouvoir interrompre la lecture."""
         if sample_rate != SAMPLE_RATE:
             divisor = math.gcd(sample_rate, SAMPLE_RATE)
             samples = resample_poly(samples.astype(np.float32), SAMPLE_RATE // divisor, sample_rate // divisor)
-        pcm = np.clip(samples * volume, -32768, 32767).astype(np.int16).tobytes()
+        pcm = np.clip(samples, -32768, 32767).astype(np.int16, copy=False).tobytes()
         for i in range(0, len(pcm), len(_SILENCE)):
             frame = pcm[i:i + len(_SILENCE)].ljust(len(_SILENCE), b"\x00")
             if not self._enqueue(_PlaybackFrame(cancelled, pcm=frame)):
@@ -222,6 +232,12 @@ class DuplexAudio:
         delivered = threading.Event()
         self._enqueue(_PlaybackFrame(cancelled, delivered=delivered))
         return delivered
+
+    def write_pause(self, milliseconds: int, cancelled: threading.Event) -> bool:
+        """Insère du silence dans la même file audio interruptible que les paroles."""
+        frames = math.ceil(milliseconds * SAMPLE_RATE / (1000 * FRAME_SAMPLES))
+        silence = _PlaybackFrame(cancelled, pcm=_SILENCE)
+        return all(self._enqueue(silence) for _ in range(frames))
 
     def _enqueue(self, block: _PlaybackFrame) -> bool:
         while not (self._closed.is_set() or block.cancelled.is_set()):
