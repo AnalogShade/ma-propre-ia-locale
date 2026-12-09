@@ -1,5 +1,7 @@
 import re
+from collections import Counter
 from dataclasses import dataclass
+from math import fsum
 
 from config import CORE_MEMORY_IDS, MAX_RETRIEVED_FACTS, MIN_MEMORY_SCORE
 from memory_rules import ASSISTANT, EPISODES, FACTS, PERSPECTIVES, USER, canonical_key, normalize, owner_hints, profile_topics
@@ -145,10 +147,21 @@ class MemoryRetriever:
                 score += 5
                 reasons.append("attribut demandé")
             if score >= MIN_MEMORY_SCORE:
-                scored.append((score, fact, reasons))
+                matched = matched_tags | matched_text
+                direct_match = (
+                    topic_match or (overview and category in owners)
+                    or bool(matched & extract_keywords(fact["key"]))
+                )
+                scored.append((score, fact, reasons, matched, direct_match))
 
         scored.sort(key=lambda item: (item[0], item[1]["importance"]), reverse=True)
-        selected = scored[:MAX_RETRIEVED_FACTS]
+        # Un terme partagé entre plusieurs fiches apporte un indice fractionnaire.
+        # Le filtre de dialogue laisse les recherches de gestion de mémoire plus larges.
+        occurrences = Counter(term for _, _, _, matched, _ in scored for term in matched)
+        selected = [
+            (score, fact, reasons) for score, fact, reasons, matched, direct_match in scored
+            if not include_continuity or direct_match or fsum(1 / occurrences[term] for term in matched) >= 1
+        ][:MAX_RETRIEVED_FACTS]
         injected = [*core, *(fact for _, fact, _ in selected)]
         details = [{"id": fact["id"], "score": score, "reasons": reasons} for score, fact, reasons in selected]
         if include_continuity:

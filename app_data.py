@@ -6,9 +6,12 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
+
+from memory_database import DATABASE_NAME, MemoryDatabase
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -154,6 +157,49 @@ class AppData:
         if self._load()["root"] and not root.is_dir():
             raise OSError(f"Le dossier de données est indisponible. Reconnectez-le puis relancez Anna.\n{root}")
 
+    @property
+    def memory_database(self):
+        """Base de travail locale, indépendante du support qui reçoit les sauvegardes."""
+        return MemoryDatabase(self.control / DATABASE_NAME)
+
+    @property
+    def memory_migrated(self):
+        return self._load().get("memory_sqlite") is True
+
+    def activate_memory(self, prepared):
+        _replace_durably(prepared, self.memory_database.path)
+        self.mark_memory_migrated()
+
+    def mark_memory_migrated(self):
+        if not self.memory_migrated:
+            self._save(memory_sqlite=True)
+
+    def save_memory_snapshot(self, database=None):
+        """Publie une copie fermée et vérifiée dans le dossier de données choisi."""
+        with self.lock:
+            database = self.memory_database if database is None else database
+            if self.pending_destination is not None or not database.path.is_file():
+                return
+            output = self.path(DATABASE_NAME, write=True)
+            self._regular(output)
+            current = database.identity()
+            if output.exists():
+                previous = MemoryDatabase(output).identity()
+                if current == previous:
+                    return
+                if current[0] != previous[0] or previous[1] >= current[1]:
+                    raise OSError(f"Une autre version de la mémoire existe dans le dossier choisi.\n{output}")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.control, prefix=".anna-snapshot-") as folder:
+                snapshot = Path(folder) / DATABASE_NAME
+                database.backup(snapshot)
+                with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".anna-snapshot-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                try:
+                    self._copy_verified(snapshot, output, temporary, _file_digest(snapshot))
+                finally:
+                    temporary.unlink(missing_ok=True)
+
     def _validate_root(self, path):
         root = path.resolve()
         if _overlap(root, self.project):
@@ -245,7 +291,7 @@ class AppData:
             entries[os.path.normcase(str(relative))] = digest
             yield [str(source), str(relative), digest]
 
-    def move_to(self, destination):
+    def move_to(self, destination, *, preserve_sources=False):
         """Copie, vérifie, active, puis retire les fichiers d'origine. Reprend après interruption."""
         with self.lock:
             target = self._validate_root(Path(destination))
@@ -259,6 +305,8 @@ class AppData:
                     return
                 if _overlap(target, self.root) and target != self.root:
                     raise OSError("Choisissez un dossier séparé du dossier de données actuel.")
+                if not self.legacy_pending:
+                    self.save_memory_snapshot()
                 manifest = list(self._manifest())
                 if any(_overlap(target, Path(item[0])) for item in manifest):
                     raise OSError("Choisissez un dossier séparé des fichiers d’origine.")
@@ -266,6 +314,8 @@ class AppData:
                 if any(target.iterdir()):
                     raise OSError("Choisissez un dossier vide ou créez un dossier dédié à Anna.")
                 move = {"target": str(target), "files": manifest, "committed": False}
+                if preserve_sources:
+                    move["preserve_sources"] = True
                 self._save(move=move)
 
             if not target.is_dir():
@@ -286,7 +336,8 @@ class AppData:
             expected = self._verify_copies(target, move)
             # Toute erreur de publication conserve les deux exemplaires.
             self._save(root=str(target), legacy=False, move={**move, "committed": True})
-            self._remove_sources(target, move["files"], expected)
+            if not move.get("preserve_sources"):
+                self._remove_sources(target, move["files"], expected)
             if "settings_digest" in move:
                 self._pending_settings.unlink(missing_ok=True)
             self._save(move=None)

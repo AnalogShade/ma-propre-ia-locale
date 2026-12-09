@@ -79,11 +79,11 @@ Les index de recherche sont ceux des moteurs publics. Pour un autre mode de dép
 
 Anna regroupe l’historique, les profils, les souvenirs, les réglages, les pièces jointes et les images générées dans un dossier distinct du code. Sous Windows, une nouvelle installation utilise par défaut `%LOCALAPPDATA%\Projet Anna\data`.
 
-Chaque ouverture commence une nouvelle conversation. Les anciens messages restent dans l’historique local, qui conserve jusqu’à 100 messages et se renouvelle au fil des échanges. Anna peut terminer en arrière-plan l’examen des tours en attente et rappeler les souvenirs durables pertinents. La compression résume les échanges plus anciens de la conversation en cours lorsqu’elle est activée dans les réglages. La commande `/clear` efface l’historique et son résumé local. Les profils et les souvenirs durables sont conservés.
+Chaque ouverture commence une nouvelle conversation. La mémoire SQLite archive les messages et Anna charge une fenêtre récente pour dialoguer. Elle peut terminer en arrière-plan l’examen des tours en attente et rappeler les souvenirs durables pertinents. La compression résume les échanges plus anciens de la conversation en cours lorsqu’elle est activée. La commande `/clear` efface l’historique actif et son résumé. Les profils et les souvenirs durables sont conservés.
 
-Si Anna détecte des données d’une ancienne version, ouvrez **Réglages de l’application → Déplacer mes données…** pour retrouver vos souvenirs. Sélectionnez un dossier vide ou créez-en un avec le nom de votre choix. Anna vérifie le contenu de toutes les copies et enregistre le nouvel emplacement avant de retirer les fichiers d’origine. Le même bouton sert à déplacer le dossier de nouveau. En cas d’interruption, revenez dans les réglages pour reprendre le déplacement ou terminer le nettoyage. Si une copie attendue manque ou diffère, Anna suspend le nettoyage et conserve les originaux encore présents.
+Au premier lancement après une mise à jour, Anna propose de migrer les anciens fichiers de mémoire JSON. Elle conserve une sauvegarde et vérifie que les données présentes dans les fichiers sont importées avant d’activer SQLite. Une confirmation s’affiche après la réussite. La section **Données personnelles** des réglages indique ensuite la base utilisée par Anna.
 
-Vous pouvez modifier vos préférences avant le déplacement. Anna les enregistre hors du dépôt et les transfère avec vos données.
+Pour changer d’emplacement, ouvrez **Réglages de l’application → Déplacer mes données…** et choisissez un dossier dédié vide. Anna inclut la mémoire et les images générées, vérifie les copies et active ensuite le nouveau dossier. En cas d’interruption, revenez dans les réglages pour reprendre le déplacement ou terminer le nettoyage. Anna garde sa base de travail sur le disque local. Une copie portable de la base est publiée dans le dossier choisi lors de la migration, avant un déplacement et à la fermeture.
 
 Si d’anciennes données ont déjà été commitées, elles restent dans l’historique Git après le déplacement.
 
@@ -191,12 +191,12 @@ Lorsque vous lancez Anna pour la première fois, voici ce à quoi vous devez vou
 
 Pour vous aider à naviguer dans le code, voici une description simplifiée des fichiers clés :
 
-* 📄 **[main.py](file:///c:/Users/Utilisateur/Documents/Dev/ma%20propre%20ia%20locale/main.py)** : Le point d'entrée central du programme. C'est lui qui orchestre la vérification préliminaire des dépendances, puis décide de lancer l'interface graphique ou le mode console.
-* 📄 **[dependency_checker.py](file:///c:/Users/Utilisateur/Documents/Dev/ma%20propre%20ia%20locale/dependency_checker.py)** : Le gardien de votre environnement. Il s'assure que tout est prêt à tourner et gère le téléchargement automatique des modules Python manquants via une interface simple.
-* 📄 **[gui.py](file:///c:/Users/Utilisateur/Documents/Dev/ma%20propre%20ia%20locale/gui.py)** : Gère toute l'interface visuelle (fenêtres, chat, boutons, animations de l'avatar et gestion de vos préférences).
-* 📄 **[ai_engine.py](file:///c:/Users/Utilisateur/Documents/Dev/ma%20propre%20ia%20locale/ai_engine.py)** : Le cerveau conversationnel. Il gère l'envoi des messages, des fichiers et des images à Ollama pour obtenir des réponses cohérentes.
-* 📄 **[stt_manager.py](file:///c:/Users/Utilisateur/Documents/Dev/ma%20propre%20ia%20locale/stt_manager.py)** : Le module d'écoute. Il s'occupe d'enregistrer votre voix et de la traduire instantanément en texte.
-* 📄 **[tts_manager.py](file:///c:/Users/Utilisateur/Documents/Dev/ma%20propre%20ia%20locale/tts_manager.py)** : La voix d'Anna. Il convertit le texte produit par l'IA en une voix fluide et parlée.
+* 📄 **[main.py](main.py)** : Le point d'entrée central du programme. C'est lui qui orchestre la vérification préliminaire des dépendances, puis décide de lancer l'interface graphique ou le mode console.
+* 📄 **[dependency_checker.py](dependency_checker.py)** : Le gardien de votre environnement. Il s'assure que tout est prêt à tourner et gère le téléchargement automatique des modules Python manquants via une interface simple.
+* 📄 **[gui.py](gui.py)** : Gère toute l'interface visuelle (fenêtres, chat, boutons, animations de l'avatar et gestion de vos préférences).
+* 📄 **[ai_engine.py](ai_engine.py)** : Le cerveau conversationnel. Il gère l'envoi des messages, des fichiers et des images à Ollama pour obtenir des réponses cohérentes.
+* 📄 **[stt_manager.py](stt_manager.py)** : Le module d'écoute. Il s'occupe d'enregistrer votre voix et de la traduire instantanément en texte.
+* 📄 **[tts_manager.py](tts_manager.py)** : La voix d'Anna. Il convertit le texte produit par l'IA en une voix fluide et parlée.
 
 ---
 

@@ -317,14 +317,20 @@ class ConversationMemory:
             if not value.strip():
                 continue
             scalar = canonical in {"nom", "prénom", "cheveux", "yeux"}
+            speaker = "user"
+            if category == FACTS and not any(f" {quote} " in f" {source} " for source in sources):
+                speaker = "assistant"
+            quotes = ((speaker, evidence.strip()),)
             if category == PERSPECTIVES:
                 if intent.explicit or len(evidence) > 360 or not expresses_perspective(evidence):
                     continue
                 value = evidence.strip()
+                quotes = (("assistant", value),)
             elif category == EPISODES:
                 reply_excerpt = normalize(value)
                 if intent.explicit or not reply_excerpt or f" {reply_excerpt} " not in f" {reply_source} ":
                     continue
+                quotes = (*quotes, ("assistant", value.strip()))
                 value = f"« {evidence.strip()[:180]} » → « {value.strip()[:180]} »"
             elif category != FACTS:
                 value_terms = extract_keywords(value) - {"cheveux", "chevelure", "yeux", "couleur", "nom", "prenom"}
@@ -345,7 +351,7 @@ class ConversationMemory:
                     and owner_hints(evidence, profile_topics(evidence), assistant_name) == {category}
                     and extract_keywords(evidence) - extract_keywords(f"{canonical} {value}")):
                 support = evidence.strip()
-            change = MemoryChange(category, canonical, value.strip(), tuple(sorted(terms)[:30]), support)
+            change = MemoryChange(category, canonical, value.strip(), tuple(sorted(terms)[:30]), support, quotes)
             if identity in changes and changes[identity].value != change.value:
                 conflicts.add(identity)
             changes[identity] = change

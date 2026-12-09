@@ -178,6 +178,45 @@ def test_voice_preserves_language_and_follows_model_decision(monkeypatch, langua
     assert requests == ["/api/show", "/api/generate", "/api/chat"]
 
 
+def test_voice_routing_receives_recent_dialogue_for_a_follow_up(monkeypatch):
+    earlier_topic = "Comment rempoter un ficus ?"
+    public_topic = "Trouve-moi des articles récents sur les pluies de météores."
+    follow_up = "Peux-tu m’en donner un ?"
+    context = [
+        {"role": "user", "content": earlier_topic},
+        {"role": "assistant", "content": "Il lui faut un pot un peu plus large."},
+        {"role": "system", "content": "Résumé des souvenirs personnels"},
+        {"role": "user", "content": public_topic},
+        {"role": "assistant", "content": "Plusieurs médias scientifiques en parlent."},
+        {"role": "user", "content": follow_up},
+    ]
+    fetched = []
+
+    def router(request):
+        prompt = json.loads(request.content)["prompt"]
+        assert public_topic in prompt
+        assert earlier_topic not in prompt and "Résumé des souvenirs personnels" not in prompt
+        assert prompt.endswith("Message " + json.dumps(follow_up, ensure_ascii=False))
+        return httpx.Response(200, json={"response": json.dumps({
+            "action": "search", "target": "articles pluies de météores cette semaine",
+        })})
+
+    async def research(request, _limit):
+        fetched.append(request)
+        return WebEvidence()
+
+    engine = AIEngine()
+    monkeypatch.setattr(engine, "_loopback_ollama_address", lambda: "http://127.0.0.1:11434")
+    monkeypatch.setattr("ai_engine.research_web", research)
+
+    async def invoke():
+        async with httpx.AsyncClient(base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(router)) as client:
+            await engine._voice_web_evidence(client, context, "modele-local", 8192)
+
+    asyncio.run(invoke())
+    assert fetched == [WebRequest("search", "articles pluies de météores cette semaine")]
+
+
 def test_search_falls_back_to_public_html_and_extracts_page(monkeypatch):
     target = "https://example.org/document"
     encoded = base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")

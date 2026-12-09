@@ -192,20 +192,30 @@ class AIEngine:
     async def _voice_web_evidence(
         self, client, context: list[dict[str, str]], model_name: str, context_size: int,
     ) -> WebEvidence | None:
-        """Fait décider le modèle local à partir de la dernière prise de parole."""
+        """Soumet la dernière prise de parole et ses références récentes au modèle local."""
         import httpx
 
         if not self._loopback_ollama_address() or not SettingsManager().get_conversation_preferences().web_access:
             return None
-        utterance = next((message["content"] for message in reversed(context) if message["role"] == "user"), "")
-        if not utterance:
+        index = next((i for i in reversed(range(len(context))) if context[i]["role"] == "user"), None)
+        if index is None or not (utterance := context[index]["content"]):
             return None
+        recent = [
+            {"role": message["role"], "content": message["content"][-650:]}
+            for message in context[max(index - 4, 0):index] if message["role"] in ("user", "assistant")
+        ]
+        prompt = (
+            WEB_ROUTING_RULES + '\nRéponds en JSON avec les champs "action" et "target". '
+            'Laisse "target" vide pour "none".'
+        )
+        if recent:
+            prompt += "\nÉchanges récents précédant la demande actuelle (contexte uniquement) :\n"
+            prompt += json.dumps(recent, ensure_ascii=False)
+        prompt += "\nMessage " + json.dumps(utterance, ensure_ascii=False)
         try:
             result = await client.post("/api/generate", timeout=15, json={
                 "model": model_name,
-                "prompt": WEB_ROUTING_RULES + '\nRéponds en JSON avec les champs "action" et "target". '
-                'Laisse "target" vide pour "none".\nMessage '
-                + json.dumps(utterance, ensure_ascii=False),
+                "prompt": prompt,
                 "stream": False,
                 "think": False,
                 "format": WEB_ROUTE_FORMAT,

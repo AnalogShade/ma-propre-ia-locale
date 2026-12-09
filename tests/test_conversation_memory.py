@@ -185,6 +185,13 @@ def test_anna_recalls_her_own_perspective_and_a_shared_episode_after_restart(con
     sources = reopened.memory.sources()
     assert set(sources[PERSPECTIVES]) == {"recits"}
     assert set(sources[EPISODES]) == {"phare_des_constellations"}
+    assert sources["index"][PERSPECTIVES]["recits"]["evidence_quotes"] == [
+        {"role": "assistant", "content": perspective},
+    ]
+    assert sources["index"][EPISODES]["phare_des_constellations"]["evidence_quotes"] == [
+        {"role": "user", "content": human_excerpt},
+        {"role": "assistant", "content": reply_excerpt},
+    ]
     assert not sources[USER]
     question = "Peux-tu me parler de toi et de ce que tu retiens de nos échanges ?"
     calls = []

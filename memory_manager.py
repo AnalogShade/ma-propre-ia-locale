@@ -4,6 +4,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from app_data import storage
 from config import (
@@ -28,6 +29,7 @@ class MemoryChange:
     value: str | None  # None signifie que le souvenir doit être oublié.
     search_terms: tuple[str, ...] = ()
     evidence: str = ""
+    evidence_quotes: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -39,10 +41,15 @@ class SummaryBatch:
 
 
 class MemoryManager:
-    """Stocke l’historique et les profils JSON, avec des écritures atomiques par fichier."""
+    """Partage le rappel entre les interfaces et conserve un historique SQLite intégral."""
 
     def __init__(self, *, new_session=False):
         self._lock = storage.lock
+        database = storage.memory_database
+        self._database = database if database.path.is_file() else None
+        if self._database is None and storage.memory_migrated:
+            raise OSError("Ouvrez Anna pour restaurer la base mémoire depuis son dossier de données.")
+        self._session_id = uuid4().hex if new_session and self._database is not None else None
         self._history_path = Path(HISTORY_FILE)
         self._profile_paths = {category: Path(filename) for category, filename in _FILES.items()}
         self._legacy_summary_path = Path(COMPRESSED_CONTEXT_FILE)
@@ -60,7 +67,16 @@ class MemoryManager:
         # Les anciens messages restent disponibles pour terminer l’apprentissage en attente.
         self._session_start = self._last_id if new_session else None
 
+    @property
+    def database_path(self):
+        """Chemin effectivement utilisé par ce gestionnaire, s’il travaille avec SQLite."""
+        return self._database.path if self._database is not None else None
+
     def _load_file(self, path, default):
+        if self._database is not None:
+            if path in self._profile_paths.values():
+                return self._database.read_collection(path.name)
+            return self._database.read_document(path.name, default)
         try:
             with storage.path(path).open(encoding="utf-8") as stream:
                 data = json.load(stream)
@@ -93,6 +109,13 @@ class MemoryManager:
                 temporary_path.unlink(missing_ok=True)
 
     def _save_file(self, path, data):
+        if self._database is not None:
+            storage.path(path, write=True)
+            if path in self._profile_paths.values():
+                self._database.write_collection(path.name, data)
+            else:
+                self._database.write_document(path.name, data)
+            return
         if path in self._unreadable:
             raise OSError(f"{path.name} est illisible. Sa copie d’origine est conservée.")
         self._write_file(storage.path(path, write=True), data)
@@ -111,14 +134,20 @@ class MemoryManager:
             self._summary = self._load_file(self._summary_path, {})
             if not self._summary:
                 try:
-                    text = storage.path(self._legacy_summary_path).read_text(encoding="utf-8")
+                    if self._database is None:
+                        text = storage.path(self._legacy_summary_path).read_text(encoding="utf-8")
+                    else:
+                        text = self._load_file(self._legacy_summary_path, "")
                     self._summary = {"text": text, "through": 0}
                 except FileNotFoundError:
                     pass
                 except (OSError, UnicodeError) as exc:
                     print(f"[Mémoire] Ancien résumé illisible ({exc}).")
 
-            loaded_history = self._load_file(self._history_path, [])[-MAX_HISTORY:]
+            loaded_history = (
+                self._database.messages(MAX_HISTORY) if self._database is not None
+                else self._load_file(self._history_path, [])[-MAX_HISTORY:]
+            )
             self.history = []
             last_history_id = 0
             for row in loaded_history:
@@ -136,6 +165,8 @@ class MemoryManager:
             self._last_id = max(
                 self._last_id, last_history_id, self._summary_cursor(), *(value for value in revisions if isinstance(value, int)),
             )
+            if self._database is not None:
+                self._last_id = max(self._last_id, self._database.last_message_id())
 
     def _set_category(self, category, data):
         if category == FACTS:
@@ -161,6 +192,9 @@ class MemoryManager:
                         "terms": tuple(term for term in record["search_terms"] if isinstance(term, str)),
                         "evidence": record.get("evidence", ""),
                         "message_id": record.get("message_id", 0),
+                        "source_turn": record.get("source_turn"),
+                        "explicit": record.get("explicit"),
+                        "evidence_quotes": record.get("evidence_quotes", ()),
                     } for key, record in scope.items() if isinstance(record.get("search_terms"), (list, tuple))
                 } for category, scope in self._metadata.items()
             }
@@ -173,17 +207,28 @@ class MemoryManager:
     def add_message(self, role, content, *, pending_learning=False, learn_with=None):
         """Ajoute un message et retourne son identifiant croissant, stable après redémarrage."""
         with self._lock:
-            self._last_id += 1
-            row = {"role": role, "content": content, "timestamp": datetime.now().isoformat(), "message_id": self._last_id}
+            if self._database is not None:
+                storage.path(self._history_path, write=True)
+                self._last_id = max(self._last_id, self._database.last_message_id())
+            message_id = self._last_id + 1
+            row = {"role": role, "content": content, "timestamp": datetime.now().isoformat(), "message_id": message_id}
+            if self._session_id is not None:
+                row["session_id"] = self._session_id
             if pending_learning:
                 row["pending_learning"] = True
-            if learn_with is not None:
-                source = next((item for item in reversed(self.history) if item["message_id"] == learn_with), None)
-                if source is not None and source["role"] == "user":
-                    source["pending_learning"] = True
-                    row["reply_to"] = learn_with
+            source = next((item for item in reversed(self.history) if item["message_id"] == learn_with), None)
+            if source is not None and source["role"] != "user":
+                source = None
+            if source is not None:
+                row["reply_to"] = learn_with
+            if self._database is not None:
+                self._database.append_message(row, {**source, "pending_learning": True} if source is not None else None)
+            if source is not None:
+                source["pending_learning"] = True
+            self._last_id = message_id
             self.history = [*self.history, row][-MAX_HISTORY:]
-            self._save_history()
+            if self._database is None:
+                self._save_history()
             return self._last_id
 
     def _save_history(self):
@@ -194,6 +239,15 @@ class MemoryManager:
 
     def next_pending(self, *, exclude=()):
         with self._lock:
+            if self._database is not None:
+                pending, replies = self._database.pending_turn(exclude)
+                if pending is None:
+                    return None
+                visible = list(self._visible_history([pending, *replies]))
+                if not visible:
+                    return {**pending, "content": "", "reply": ""}
+                reply = next((row["content"] for row in visible[1:] if isinstance(row.get("content"), str)), "")
+                return {**pending, "reply": reply}
             pending = next((
                 row for row in self.history
                 if row.get("pending_learning") and row["message_id"] not in exclude
@@ -212,9 +266,13 @@ class MemoryManager:
 
     def finish_pending(self, message_id):
         with self._lock:
+            if self._database is not None:
+                storage.path(self._history_path, write=True)
+                self._database.finish_pending(message_id)
             for row in self.history:
                 if row["message_id"] == message_id and row.pop("pending_learning", None):
-                    self._save_history()
+                    if self._database is None:
+                        self._save_history()
                     return
 
     def apply_changes(self, changes: list[MemoryChange], message_id: int, *, explicit: bool):
@@ -255,10 +313,18 @@ class MemoryManager:
                     for alias in aliases:
                         data.pop(alias)
                     record = {**previous, "message_id": message_id, "explicit": explicit}
+                    source = next((row for row in reversed(self.history) if row["message_id"] == message_id), None)
+                    if source is not None:
+                        record["source_turn"] = {
+                            field: source[field] for field in ("role", "timestamp", "session_id") if field in source
+                        }
+                    else:
+                        record.pop("source_turn", None)
                     if change.value is None:
                         record.update(blocked=True, hidden_through=message_id)
                         record.pop("search_terms", None)
                         record.pop("evidence", None)
+                        record.pop("evidence_quotes", None)
                         if isinstance(revision, int) and not previous.get("blocked"):
                             record["hidden_source"] = revision
                     else:
@@ -268,9 +334,17 @@ class MemoryManager:
                             record["evidence"] = change.evidence
                         else:
                             record.pop("evidence", None)
+                        if change.evidence_quotes:
+                            record["evidence_quotes"] = [
+                                {"role": role, "content": content} for role, content in change.evidence_quotes
+                            ]
+                        else:
+                            record.pop("evidence_quotes", None)
                         data[key] = self._fact_value(previous_value, change.value) if category in _FACT_SCOPES else change.value
                     metadata[key] = record
-                    committed.append(MemoryChange(category, key, change.value, change.search_terms, change.evidence))
+                    committed.append(MemoryChange(
+                        category, key, change.value, change.search_terms, change.evidence, change.evidence_quotes,
+                    ))
 
                 if committed:
                     try:
@@ -399,10 +473,21 @@ class MemoryManager:
         """Sélectionne les messages anciens après le dernier identifiant résumé."""
         with self._lock:
             session = self._session_history()
-            older = [row for row in session[:-context_size] if row["message_id"] > self._summary_cursor()][:20]
+            if context_size <= 0 or len(session) <= context_size:
+                return None
+            if self._database is None:
+                older = [row for row in session[:-context_size] if row["message_id"] > self._summary_cursor()][:20]
+                visibility_rows = session
+            else:
+                session_start = self._session_start or 0
+                older, preceding = self._database.summary_rows(
+                    after=max(session_start, self._summary_cursor()),
+                    before=session[-context_size]["message_id"], session_start=session_start, limit=20,
+                )
+                visibility_rows = [*preceding, *older]
             if len(older) < 5:
                 return None
-            visible = {row["message_id"] for row in self._visible_history(session)}
+            visible = {row["message_id"] for row in self._visible_history(visibility_rows)}
             messages = [
                 {"role": row["role"], "content": row["content"][:450]} for row in older
                 if row["role"] in ("user", "assistant") and isinstance(row.get("content"), str)
@@ -422,9 +507,13 @@ class MemoryManager:
         """Efface l’historique et son résumé. Les profils et faits durables sont indépendants."""
         with self._lock:
             paths = (self._history_path, self._legacy_summary_path, self._summary_path)
-            for path in paths:
-                storage.path(path, write=True).unlink(missing_ok=True)
-                self._unreadable.discard(path)
+            if self._database is not None:
+                storage.path(self._history_path, write=True)
+                self._database.clear_history(documents=(path.name for path in paths[1:]))
+            else:
+                for path in paths:
+                    storage.path(path, write=True).unlink(missing_ok=True)
+                    self._unreadable.discard(path)
             self._generation += 1
             self.history = []
             self._summary = {}

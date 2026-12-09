@@ -224,7 +224,7 @@ def test_settings_menu_can_save_before_migration(monkeypatch):
 
         app = AnnaGUI.__new__(AnnaGUI)
         app.root = root
-        app.ctrl = SimpleNamespace(settings=SettingsManager())
+        app.ctrl = SimpleNamespace(settings=SettingsManager(), memory=MemoryManager())
         app.tts_manager = None
         app.stt_manager = None
         monkeypatch.setattr("gui.messagebox.showinfo", lambda *args, **kwargs: None)
@@ -248,6 +248,27 @@ def test_settings_menu_can_save_before_migration(monkeypatch):
         assert old_settings.read_text(encoding="utf-8") == '{"history_context_size": 10}'
     finally:
         root.destroy()
+
+
+def test_data_settings_show_the_working_sqlite_path(monkeypatch):
+    from gui import AnnaGUI
+    from memory_migration import prepare_memory
+
+    labels = []
+    widget = SimpleNamespace(pack=lambda **_: None, config=lambda **_: None)
+
+    def label(_parent, *, text="", **_options):
+        labels.append(text)
+        return widget
+
+    monkeypatch.setattr("gui.tk.Frame", lambda *_args, **_options: widget)
+    monkeypatch.setattr("gui.tk.Label", label)
+    monkeypatch.setattr("gui.neon.Button", lambda *_args, **_options: widget)
+    assert prepare_memory(storage, lambda _source: pytest.fail("Installation neuve"))
+    app = AnnaGUI.__new__(AnnaGUI)
+    app.ctrl = SimpleNamespace(memory=MemoryManager())
+    app._build_data_settings(None)
+    assert f"Mémoire SQLite active\n{storage.memory_database.path}" in labels
 
 
 def test_generated_images_use_active_data_folder(tmp_path, monkeypatch):

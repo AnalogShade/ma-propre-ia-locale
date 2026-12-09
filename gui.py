@@ -2923,6 +2923,12 @@ Note : Shift + Entrée pour un saut de ligne."""
             panel, bg=neon.PANEL, fg=neon.TEXT, justify="left", wraplength=455, anchor="w",
         )
         status.pack(fill="x", pady=(3, 6))
+        database_path = self.ctrl.memory.database_path
+        if database_path is not None:
+            tk.Label(
+                panel, text=f"Mémoire SQLite active\n{database_path}", bg=neon.PANEL,
+                fg=neon.TEXT, justify="left", wraplength=455, anchor="w",
+            ).pack(fill="x", pady=(0, 6))
 
         def refresh():
             if storage.cleanup_pending:
