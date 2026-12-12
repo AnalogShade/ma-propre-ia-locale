@@ -631,6 +631,7 @@ def test_transcription_detects_language_and_live_voice_filters_uncertain_segment
     manager = STTManager.__new__(STTManager)
     manager.is_model_ready = True
     manager.model_name = "small"
+    manager._get_preferred_language = lambda: None
     manager.model = SimpleNamespace(transcribe=transcribe)
     assert manager.transcribe_live([0.0] * 320) == LiveTranscription("Non.", 2, 1, 0.61, -0.99)
     assert seen[-1]["initial_prompt"] is None
@@ -639,6 +640,63 @@ def test_transcription_detects_language_and_live_voice_filters_uncertain_segment
     manager._transcribe_audio(np.zeros(320, dtype=np.float32))
     assert seen[-1].get("initial_prompt") is None
     assert seen[-1].get("language") is None
+
+
+@pytest.mark.parametrize(
+    "scores, preferred, speech_duration, retry, calls, language",
+    [
+        ({"no": 0.45, "fr": 0.40}, "fr", 1.0, "valid", [None, "fr"], "fr"),
+        ({"pt": 0.45, "es": 0.40}, "es", 1.0, "valid", [None, "es"], "es"),
+        ({"ja": 0.45, "ko": 0.40}, "ko", 1.0, "valid", [None, "ko"], "ko"),
+        ({"en": 0.97, "fr": 0.02}, "fr", 1.0, "valid", [None], "en"),
+        ({"no": 0.18, "fr": 0.13}, "fr", 1.0, "valid", [None], "no"),
+        ({"fr": 0.80}, "fr", 1.0, "valid", [None], "fr"),
+        ({"no": 0.45, "fr": 0.40}, None, 1.0, "valid", [None], "no"),
+        ({"no": 0.45, "fr": 0.40}, "fr", 0.0, "valid", [None], "no"),
+        ({"no": 0.45, "fr": 0.40}, "fr", 1.0, "uncertain", [None, "fr"], "no"),
+        ({"pt": 0.45, "es": 0.40}, "es", 1.0, "error", [None, "es"], "pt"),
+    ],
+    ids=[
+        "prefer-french", "prefer-spanish", "prefer-korean", "clear-english", "low-preference-score",
+        "already-preferred", "automatic", "silence", "unusable-retry", "failed-retry",
+    ],
+)
+def test_speech_language_preference(scores, preferred, speech_duration, retry, calls, language):
+    seen = []
+    detected = max(scores, key=scores.get)
+    score = scores[detected]
+    info = SimpleNamespace(
+        language=detected, language_probability=score, duration_after_vad=speech_duration,
+        all_language_probs=list(scores.items()),
+    )
+
+    def transcribe(audio, **options):
+        candidate = options.get("language")
+        seen.append(candidate)
+
+        def segments():
+            if candidate and retry == "error":
+                raise RuntimeError("Décodage impossible")
+            uncertain = candidate and retry == "uncertain"
+            yield SimpleNamespace(
+                text=candidate or detected, no_speech_prob=0.6 if uncertain else 0.1,
+                avg_logprob=-0.95 if uncertain else -0.2,
+            )
+
+        return segments(), info
+
+    manager = STTManager.__new__(STTManager)
+    manager.is_model_ready = True
+    manager._get_preferred_language = lambda: preferred
+    manager.model = SimpleNamespace(transcribe=transcribe)
+
+    result = manager.transcribe_live([0.0] * 320)
+    assert seen == calls
+    assert (result.text, result.language) == (language, language)
+    assert (result.detected_language, result.language_probability) == (detected, score)
+    seen.clear()
+    assert manager._transcribe_audio(np.zeros(320, dtype=np.float32)) == language
+    assert seen == calls
 
 
 def test_silero_rejects_brief_broadband_noise():

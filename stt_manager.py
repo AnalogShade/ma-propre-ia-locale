@@ -7,12 +7,17 @@ except ImportError:
     HAS_STT_DEPS = False
 
 import wave
+import logging
 import threading
 import os
 import queue
 from collections import deque
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
+
+
+_PREFERRED_LANGUAGE_WEIGHT = 1.5
+_MIN_PREFERRED_LANGUAGE_PROBABILITY = 0.15
 
 
 class SpeechConfirmation:
@@ -51,6 +56,9 @@ class LiveTranscription:
     rejected: int
     max_no_speech: Optional[float] = None
     min_log_probability: Optional[float] = None
+    detected_language: Optional[str] = None
+    language_probability: Optional[float] = None
+    language: Optional[str] = None
 
 
 class _PhraseBuffer:
@@ -113,9 +121,12 @@ class _PhraseBuffer:
 
 
 class STTManager:
-    def __init__(self, model_name="tiny", on_model_ready=None, on_model_error=None, 
-                 silence_threshold=0.015, silence_duration_limit=0.8, 
-                 pre_roll_duration=0.3, min_phrase_duration=0.3):
+    def __init__(
+        self, model_name="tiny", on_model_ready=None, on_model_error=None,
+        silence_threshold=0.015, silence_duration_limit=0.8,
+        pre_roll_duration=0.3, min_phrase_duration=0.3, *,
+        get_preferred_language: Callable[[], Optional[str]] = lambda: None,
+    ):
         if not HAS_STT_DEPS:
             raise ImportError("Dépendances manquantes pour STT (sounddevice, numpy, faster-whisper).")
         # États du modèle
@@ -124,6 +135,7 @@ class STTManager:
         self.is_model_ready = False
         self.model_load_error = None
         self.model = None
+        self._get_preferred_language = get_preferred_language
         
         # États d'enregistrement
         self.is_recording = False
@@ -274,14 +286,15 @@ class STTManager:
         """Transcrit une phrase et filtre les segments incertains du direct."""
         if not self.is_model_ready:
             raise RuntimeError("Le modèle de transcription n'est pas prêt.")
-        segments = list(self._transcribe_segments(
+        segments, detection, language = self._transcribe_segments(
             np.asarray(phrase, dtype=np.float32),
             vad_filter=True, initial_prompt=None, condition_on_previous_text=False,
-        ))
+        )
+        segments = list(segments)
         accepted = []
         rejected = 0
         for segment in segments:
-            if segment.no_speech_prob >= 0.50 and segment.avg_logprob <= -0.80:
+            if self._uncertain_segment(segment):
                 rejected += 1
                 continue
             if segment.text.strip():
@@ -293,7 +306,14 @@ class STTManager:
             rejected=rejected,
             max_no_speech=max((segment.no_speech_prob for segment in segments), default=None),
             min_log_probability=min((segment.avg_logprob for segment in segments), default=None),
+            detected_language=detection.language if detection is not None else None,
+            language_probability=detection.language_probability if detection is not None else None,
+            language=language,
         )
+
+    @staticmethod
+    def _uncertain_segment(segment) -> bool:
+        return segment.no_speech_prob >= 0.50 and segment.avg_logprob <= -0.80
 
     def _recording_worker(self):
         """Thread worker traitant le flux audio et détectant les pauses (VAD)."""
@@ -334,16 +354,41 @@ class STTManager:
             self._maybe_call_all_done()
 
     def _transcribe_audio(self, audio_np, vad_filter: bool = False) -> str:
-        segments = self._transcribe_segments(audio_np, vad_filter=vad_filter)
+        segments, _, _ = self._transcribe_segments(audio_np, vad_filter=vad_filter)
         return " ".join(segment.text for segment in segments).strip()
 
     def _transcribe_segments(self, audio_np, **options):
-        # Écrêter l'audio pour éviter les distorsions.
-        # Whisper détecte la langue de chaque prise de parole.
-        segments, _ = self.model.transcribe(
-            np.clip(audio_np, -1.0, 1.0), beam_size=5, **options,
-        )
-        return segments
+        audio = np.clip(audio_np, -1.0, 1.0)
+        model = self.model
+        preferred_language = self._get_preferred_language()
+        segments, detection = model.transcribe(audio, beam_size=5, **options)
+        language = detection.language if detection is not None else None
+        if (
+            not preferred_language or detection is None or language == preferred_language
+            or not detection.duration_after_vad
+        ):
+            return segments, detection, language
+
+        # La préférence départage deux langues plausibles après la détection automatique.
+        preferred_probability = dict(detection.all_language_probs or ()).get(preferred_language, 0.0)
+        if (
+            preferred_probability < _MIN_PREFERRED_LANGUAGE_PROBABILITY
+            or preferred_probability * _PREFERRED_LANGUAGE_WEIGHT < detection.language_probability
+        ):
+            return segments, detection, language
+
+        # Whisper ne décode le texte qu'à l'itération. On peut garder le résultat automatique en réserve.
+        try:
+            preferred_segments, _ = model.transcribe(
+                audio, beam_size=5, language=preferred_language, **options,
+            )
+            preferred_segments = list(preferred_segments)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Essai dans la langue préférée ignoré (%s).", type(exc).__name__)
+            return segments, detection, language
+        if any(segment.text.strip() and not self._uncertain_segment(segment) for segment in preferred_segments):
+            return preferred_segments, detection, preferred_language
+        return segments, detection, language
 
     def _maybe_call_all_done(self):
         """Méthode interne thread-safe appelant le callback on_all_done."""

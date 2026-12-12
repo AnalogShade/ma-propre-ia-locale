@@ -1,15 +1,18 @@
 import base64
 import io
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 import main
 from app_data import storage
-from memory_database import DATABASE_NAME, MemoryDatabase
-from memory_manager import MemoryManager
+from memory_database import DATABASE_NAME, SCHEMA_VERSION, MemoryDatabase
+from memory_manager import MemoryChange, MemoryManager, SummaryBatch
 from memory_migration import prepare_memory
+from memory_rules import EPISODES, FACTS, USER
 from stable_diffusion_service import StableDiffusionService
 
 
@@ -178,3 +181,108 @@ def test_pending_work_survives_the_recent_window_and_clear_removes_archived_mess
     assert len(storage.memory_database.messages()) == 112
     reopened.clear()
     assert storage.memory_database.messages() == []
+
+
+@pytest.mark.parametrize("portable_only", [False, True])
+def test_upgrade_v1_preserves_history_and_a_restorable_backup(portable_only):
+    assert prepare_memory(storage, lambda _folder: True)
+    memory = MemoryManager()
+    original = memory.add_message("user", "La serre ouvre en avril.", pending_learning=True)
+    memory.apply_changes([MemoryChange(FACTS, "horaire_serre", "La serre ouvre en avril.")], original, explicit=True)
+    memory.save_summary(SummaryBatch("", [], original, 0), "La serre ouvre en avril.")
+    database = storage.memory_database
+    before = database.identity()
+    with closing(sqlite3.connect(database.path)) as connection, connection:
+        connection.execute("DROP TABLE memory_versions")
+        connection.execute("PRAGMA user_version = 1")
+    storage.save_memory_snapshot()
+    if portable_only:
+        database.path.unlink()
+
+    assert prepare_memory(storage, lambda _folder: pytest.fail("Une base existe déjà"))
+    assert database.schema_version() == SCHEMA_VERSION
+    assert database.identity()[:2] == (before[0], before[1] + 1)
+    archive, = (storage.control / "sauvegardes").glob("memoire-sqlite-v1-*.sqlite3")
+    backup = MemoryDatabase(archive)
+    backup.verify()
+    assert backup.schema_version() == 1 and backup.identity() == before
+    assert backup.messages() == database.messages()
+    assert backup.read_collection("long_term_facts.json") == database.read_collection("long_term_facts.json")
+    assert backup.read_document("compressed_context.json", None) == database.read_document("compressed_context.json", None)
+    assert MemoryManager().next_pending()["message_id"] == original
+
+
+def test_sqlite_publishes_every_change_and_finishes_a_turn_in_the_same_transaction():
+    assert prepare_memory(storage, lambda _folder: True)
+    memory = MemoryManager()
+    message = memory.add_message("user", "Je joue du hautbois et la serre ouvre en avril.", pending_learning=True)
+    changes = [
+        MemoryChange(USER, "instrument", "hautbois"),
+        MemoryChange(FACTS, "horaire_serre", "La serre ouvre en avril."),
+    ]
+    with closing(sqlite3.connect(memory.database_path)) as connection, connection:
+        connection.execute("""
+            CREATE TRIGGER fail_fact BEFORE INSERT ON memories WHEN NEW.collection = 'long_term_facts.json'
+            BEGIN SELECT RAISE(ABORT, 'échec simulé'); END
+        """)
+    previous = storage.memory_database.identity()
+    assert memory.apply_changes(changes, message, explicit=False, finish_pending=True) == ([], True)
+    assert storage.memory_database.identity() == previous
+    reopened = MemoryManager()
+    assert not reopened.user_profile and not reopened.facts
+    assert reopened.next_pending()["message_id"] == message
+
+    with closing(sqlite3.connect(memory.database_path)) as connection, connection:
+        connection.execute("DROP TRIGGER fail_fact")
+    assert memory.apply_changes(changes, message, explicit=False, finish_pending=True) == (changes, False)
+    assert memory.apply_changes(changes, message, explicit=False, finish_pending=True) == ([], False)
+    assert MemoryManager().next_pending() is None
+    assert MemoryManager().user_profile == {"instrument": "hautbois"}
+
+
+def test_sqlite_correction_keeps_source_history_and_invalidates_derived_context():
+    assert prepare_memory(storage, lambda _folder: True)
+    memory = MemoryManager()
+    old = memory.add_message("user", "La serre ouvre en avril.", pending_learning=True)
+    memory.add_message("assistant", "La visite commence en avril.", learn_with=old)
+    memory.apply_changes([
+        MemoryChange(FACTS, "horaire_serre", "La serre ouvre en avril."),
+        MemoryChange(EPISODES, "visite_serre", "« La serre ouvre en avril. » → « La visite commence en avril. »"),
+    ], old, explicit=True)
+    batch = SummaryBatch("", [], old, 0)
+    memory.save_summary(batch, "La serre ouvre en avril.")
+    correction = memory.add_message("user", "En fait, la serre ouvre en juin.")
+    updated = MemoryChange(FACTS, "horaire_serre", "La serre ouvre en juin.", operation="correct")
+    assert memory.apply_changes([updated], correction, explicit=False) == ([updated], False)
+    reopened = MemoryManager()
+    assert reopened.facts["horaire_serre"]["value"] == "La serre ouvre en juin."
+    assert reopened.sources()["index"][EPISODES]["visite_serre"]["superseded"]
+    assert not reopened.compressed_context()
+    assert reopened.next_pending()["content"] == ""
+    memory.save_summary(batch, "La serre ouvre en avril.")
+    assert not memory.compressed_context()
+    assert storage.memory_database.messages()[0]["content"] == "La serre ouvre en avril."
+    with closing(sqlite3.connect(reopened.database_path)) as connection:
+        previous, = connection.execute("SELECT value FROM memory_versions WHERE key = 'horaire_serre'").fetchone()
+    assert json.loads(previous)["value"] == "La serre ouvre en avril."
+
+    repeat = reopened.add_message("user", "J’ai entendu dire que la serre ouvre en avril.")
+    stale = MemoryChange(FACTS, "horaire_serre", "La serre ouvre en avril.")
+    assert reopened.apply_changes([stale], repeat, explicit=False) == ([], False)
+    forget = reopened.add_message("user", "Oublie l’horaire de la serre.")
+    reopened.apply_changes([MemoryChange(FACTS, "horaire_serre", None)], forget, explicit=True)
+    with closing(sqlite3.connect(reopened.database_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM memory_versions").fetchone() == (0,)
+
+
+def test_sqlite_rejects_a_revision_prepared_from_an_older_snapshot():
+    assert prepare_memory(storage, lambda _folder: True)
+    first = MemoryManager()
+    first.add_fact("couleur_voile", "La voile est rouge.")
+    stale = MemoryManager()
+    correction = first.add_message("user", "La voile est verte.")
+    first.apply_changes([MemoryChange(FACTS, "couleur_voile", "La voile est verte.")], correction, explicit=True)
+    retry = first.add_message("user", "La voile rouge ?")
+    candidate = MemoryChange(FACTS, "couleur_voile", "La voile est rouge.")
+    assert stale.apply_changes([candidate], retry, explicit=True) == ([], True)
+    assert MemoryManager().facts["couleur_voile"]["value"] == "La voile est verte."

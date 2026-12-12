@@ -9,6 +9,9 @@ FACTS = "long_term_facts"
 PERSPECTIVES = "assistant_perspectives"
 EPISODES = "conversation_episodes"
 MEMORY_CATEGORIES = (USER, ASSISTANT, FACTS, PERSPECTIVES, EPISODES)
+MEMORY_NATURES = ("fact", "preference", "convention", "hypothesis", "perspective", "episode")
+MEMORY_SCOPES = ("durable", "fiction", "turn")
+MEMORY_OPERATIONS = ("record", "correct", "withdraw")
 
 
 def normalize(text: str) -> str:
@@ -103,6 +106,12 @@ class MemoryIntent:
             r"(?: (?:pour plus tard|pour la prochaine fois|s il te plait))?",
             self.target,
         ))
+
+
+@dataclass(frozen=True)
+class MemoryPlan:
+    memories: list[dict]
+    followup: str = ""
 
 
 _MEMORY_INTENTS = (

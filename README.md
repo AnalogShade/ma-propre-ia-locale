@@ -71,7 +71,7 @@ Le modèle interprète votre demande dans la langue que vous utilisez. Il décid
 
 Le modèle choisit les mots-clés et la langue de la requête sur le PC. Anna envoie la requête au formulaire HTML public de DuckDuckGo et essaie la page de recherche Bing quand DuckDuckGo ne fournit aucun résultat exploitable. Elle extrait ensuite le texte des pages avec Beautiful Soup, sur votre machine et sans clé d’API. Les pages publiques en HTML ou en texte brut sont prises en charge. Les sites dont le contenu dépend de JavaScript, d’un compte ou d’un abonnement peuvent fournir un texte incomplet. [DuckDuckGo HTML](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) · [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/)
 
-En vocal et en dictée, Whisper détecte la langue parlée. La prononciation de la réponse dépend de la voix Piper sélectionnée. [faster-whisper](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py)
+En vocal et en dictée, Whisper détecte la langue parlée à chaque prise de parole. Dans **Réglages de l’application**, **Langue préférée en cas de doute** propose le choix **Automatique** par défaut. Vous pouvez chercher une langue par son nom pour la privilégier lorsque les scores sont proches. Une détection nette prime sur la préférence. La prononciation de la réponse dépend de la voix Piper sélectionnée. [faster-whisper](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py)
 
 Les index de recherche sont ceux des moteurs publics. Pour un autre mode de déploiement, SearXNG permet d’héberger un métamoteur sur votre machine et YaCy peut constituer votre propre index des sites explorés. [SearXNG](https://docs.searxng.org/) · [YaCy](https://yacy.net/)
 

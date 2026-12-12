@@ -9,7 +9,7 @@ import pytest
 from agent_controller import AgentController
 from live_voice import LiveVoiceSession
 from memory_manager import MemoryChange, MemoryManager
-from memory_rules import ASSISTANT, EPISODES, FACTS, PERSPECTIVES, USER, memory_intent
+from memory_rules import ASSISTANT, EPISODES, FACTS, PERSPECTIVES, USER, MemoryPlan, memory_intent
 from stt_manager import LiveTranscription
 
 
@@ -246,6 +246,116 @@ def test_correction_coalesces_legacy_aliases_and_forget_is_per_owner(controller,
     assert "noirs" not in str(MemoryManager().get_context())
     assert "Ils sont châtains." not in str(MemoryManager().get_context())
 
+
+@pytest.mark.parametrize("use_voice", [False, True])
+@pytest.mark.parametrize("classifier_followup", ["question", "evidence", "omitted", "whole_message_as_evidence"])
+def test_correction_and_question_share_a_turn(controller, monkeypatch, use_voice, classifier_followup):
+    before = "La navette quitte le quai nord."
+    after = "La navette quitte le quai ouest."
+    question = "De quel quai part la navette ?"
+    controller.memory.add_fact("quai_navette", before)
+    calls = []
+
+    async def classify(_text, action, _recent, known, _model):
+        assert action == "correct"
+        assert known["long_term_facts_quai_navette"]["value"] == before
+        calls.append("correction")
+        evidence = message if classifier_followup == "whole_message_as_evidence" else after
+        returned = {"question": question, "evidence": after}.get(classifier_followup, "")
+        return MemoryPlan([proposal(FACTS, "quai_navette", after, evidence)], returned)
+
+    def check(history, prompt):
+        assert history[-1]["content"] == question
+        assert after in prompt and before not in prompt
+        assert controller.memory.facts["quai_navette"]["value"] == after
+        calls.append("dialogue")
+        return "Elle part du quai ouest."
+
+    async def voice(history, _name, _model, *, memory_prompt):
+        yield check(history, memory_prompt)
+
+    monkeypatch.setattr(controller.engine, "plan_memory", classify)
+    monkeypatch.setattr(controller.engine, "stream_voice_response", voice)
+    monkeypatch.setattr(controller.engine, "get_response", lambda history, **kw: check(history, kw["user_summary"]))
+    message = f"Corrige le souvenir du quai de la navette. {after} {question}"
+    if use_voice:
+        result = played_turn(controller, message)
+    else:
+        result = controller.process_user_message_sync(message)["content"]
+    assert result == "Elle part du quai ouest."
+    assert calls == ["correction", "dialogue"]
+    assert sum(row["role"] == "user" for row in controller.memory.history) == 1
+
+
+def test_fictional_facts_stay_in_their_named_story(controller, monkeypatch):
+    examples = {"Lumen": "La capitaine se nomme Yara.", "Atlas": "La capitaine se nomme Imane."}
+
+    async def classify(text, *_args):
+        world, statement = next((world, statement) for world, statement in examples.items() if world in text)
+        return MemoryPlan([{
+            **proposal(FACTS, "nom_capitaine", statement, statement),
+            "scope": "fiction", "frame": world, "nature": "fact",
+        }])
+
+    monkeypatch.setattr(controller.engine, "plan_memory", classify)
+    for world, statement in examples.items():
+        controller.process_user_message_sync(f"Retiens que dans notre histoire {world}. {statement}")
+    controller.clear_history()
+    reopened = AgentController()
+    reopened.conversation.close()
+
+    for world, expected in examples.items():
+        with reopened.conversation.turn(f"Quel est le nom de la capitaine dans {world} ?") as turn:
+            prompt = reopened.conversation.context_for(turn).voice_prompt()
+        assert expected in prompt
+        assert all(other not in prompt for other in examples.values() if other != expected)
+    with reopened.conversation.turn("Quel est le nom de la capitaine ?") as turn:
+        assert all(value not in reopened.conversation.context_for(turn).voice_prompt() for value in examples.values())
+
+
+def test_turn_reaction_question_and_hypothesis_do_not_become_durable_facts(controller, monkeypatch):
+    message = "La troupe pourrait jouer à Orme. La date est-elle fixée à lundi ?"
+    answer = "Pour moi, cette décision est difficile aujourd’hui."
+
+    async def classify(*_args):
+        return MemoryPlan([
+            {**proposal(FACTS, "lieu", "La troupe joue à Orme.", "La troupe pourrait jouer à Orme"),
+             "nature": "hypothesis"},
+            proposal(FACTS, "date", "La troupe joue lundi.", "La date est-elle fixée à lundi"),
+            {**proposal(PERSPECTIVES, "reponse", answer, answer), "scope": "turn"},
+        ])
+
+    monkeypatch.setattr(controller.engine, "get_response", lambda *_args, **_kw: answer)
+    monkeypatch.setattr(controller.engine, "plan_memory", classify)
+    controller.process_user_message_sync(message)
+    drain(controller)
+    assert not controller.memory.facts and not controller.memory.sources()[PERSPECTIVES]
+
+
+def test_withdrawn_episode_can_be_forgotten_but_does_not_return_spontaneously(controller, monkeypatch):
+    episode = "« Le belvédère avait des fanions. » → « Je me rappelle cette visite. »"
+    controller.memory.process_extracted_fact({"categorie": EPISODES, "cle": "belvedere_fanions", "valeur": episode})
+    fact_id = "conversation_episodes_belvedere_fanions"
+    request = "La visite des fanions du belvédère, laissons ce souvenir de côté."
+
+    async def classify(text, action, _recent, known, _model):
+        assert fact_id in known
+        decision = proposal(EPISODES, "belvedere_fanions", "", text, fact_id)
+        return MemoryPlan([{**decision, "operation": "withdraw" if action == "auto" else "record"}])
+
+    monkeypatch.setattr(controller.engine, "plan_memory", classify)
+    controller.process_user_message_sync(request)
+    drain(controller)
+    reopened = AgentController()
+    monkeypatch.setattr(reopened.engine, "plan_memory", classify)
+    assert reopened.memory.sources()["index"][EPISODES]["belvedere_fanions"]["withdrawn"]
+    answer = reopened.conversation.retriever.retrieve(
+        "As-tu des souvenirs du belvédère et de ses fanions ?", reopened.memory.sources(), include_continuity=True,
+    )
+    assert fact_id not in {item["id"] for item in answer.injected_facts}
+    assert "retire" in reopened.process_user_message_sync("Oublie le souvenir des fanions du belvédère.")["content"]
+    assert not MemoryManager().sources()[EPISODES]
+    drain(reopened)
 
 def test_explicit_reference_and_private_turn(controller, monkeypatch):
     with controller.conversation.turn("Je préfère les réponses courtes.") as turn:

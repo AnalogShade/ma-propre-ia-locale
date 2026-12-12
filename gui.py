@@ -18,6 +18,7 @@ from config import (
 )
 from ui import neon_theme as neon
 from ui.scroll_panel import ScrollPanel
+from ui.speech_language import SpeechLanguagePicker
 
 
 class ConfirmVisionRiskDialog(tk.Toplevel):
@@ -182,7 +183,8 @@ class AnnaGUI:
                 self.stt_manager = STTManager(
                     model_name=stt_model,
                     on_model_ready=self._on_stt_ready,
-                    on_model_error=self._on_stt_error
+                    on_model_error=self._on_stt_error,
+                    get_preferred_language=self.ctrl.settings.get_preferred_speech_language,
                 )
             except Exception as e:
                 print(f"[GUI STT ERROR] {e}")
@@ -897,7 +899,9 @@ class AnnaGUI:
             return
 
         if self.live_stt_manager is None or self.live_stt_manager.model_load_error:
-            self.live_stt_manager = STTManager(model_name="small")
+            self.live_stt_manager = STTManager(
+                model_name="small", get_preferred_language=self.ctrl.settings.get_preferred_speech_language,
+            )
         self.tts_manager.stop()
         self.current_tts_tag = None
         self._retry_model_loading()
@@ -3230,6 +3234,13 @@ Note : Shift + Entrée pour un saut de ligne."""
         )
         r_large.pack(anchor="w", padx=20, pady=(2, 15))
 
+        tk.Label(
+            body, text="Langue préférée en cas de doute (dictée et direct)",
+            bg=neon.PANEL, fg=neon.TEXT,
+        ).pack(anchor="w", padx=20)
+        speech_language = SpeechLanguagePicker(body, self.ctrl.settings.get_preferred_speech_language())
+        speech_language.pack(anchor="w", padx=20, pady=(4, 15))
+
         # Section TTS (Synthèse vocale)
         tk.Label(body, text="Synthèse vocale (TTS)", bg=neon.PANEL, fg=neon.VIOLET, font=(neon.FONT, 9, "bold")).pack(anchor="w", padx=20, pady=(5, 5))
         
@@ -3285,10 +3296,18 @@ Note : Shift + Entrée pour un saut de ligne."""
         # Boutons Sauvegarder et Fermer
 
         def save():
+            try:
+                preferred_language = speech_language.get_language()
+            except ValueError as exc:
+                messagebox.showerror("Langue de transcription", str(exc), parent=dialog)
+                speech_language.focus_set()
+                return
+
             self.ctrl.settings.set_setting("history_context_size", int(scale.get()))
             self.ctrl.settings.set_setting("enable_compressed_context", enable_var.get())
             self.ctrl.settings.set_setting("enable_auto_ollama", auto_ollama_var.get())
             self.ctrl.settings.set_setting("model_context_size", int(ctx_var.get()))
+            self.ctrl.settings.set_preferred_speech_language(preferred_language)
             
             # Gérer le changement de modèle STT
             old_stt_model = self.ctrl.settings.get_setting("stt_model", "tiny")

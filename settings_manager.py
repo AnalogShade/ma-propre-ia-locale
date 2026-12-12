@@ -62,6 +62,19 @@ class SettingsManager:
         """
         return self.settings.get(key, default)
 
+    def get_preferred_speech_language(self) -> str | None:
+        """Donne la langue à privilégier quand la détection vocale hésite."""
+        legacy = "fr" if self.get_setting("stt_prefer_quebec_french") is True else None
+        saved = self.get_setting("stt_preferred_language", legacy)
+        return (saved.strip().lower() or None) if isinstance(saved, str) else None
+
+    def set_preferred_speech_language(self, language: str | None) -> None:
+        """Enregistre un code de langue ou le mode automatique."""
+        with storage.lock:
+            self.settings["stt_preferred_language"] = language
+            self.settings.pop("stt_prefer_quebec_french", None)
+            self.save_settings()
+
     def get_conversation_preferences(self) -> ConversationPreferences:
         """Lit les préférences facultatives de dialogue et de lecture vocale."""
         saved = self.get_setting("conversation_preferences", {})

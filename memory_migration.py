@@ -11,7 +11,7 @@ from config import (
     ASSISTANT_PERSPECTIVES_FILE, ASSISTANT_PROFILE_FILE, COMPRESSED_CONTEXT_FILE,
     CONVERSATION_EPISODES_FILE, FACTS_FILE, HISTORY_FILE, USER_PROFILE_FILE,
 )
-from memory_database import DATABASE_NAME, MemoryDatabase
+from memory_database import DATABASE_NAME, SCHEMA_VERSION, MemoryDatabase
 
 
 _COLLECTIONS = (
@@ -117,6 +117,26 @@ def _import_database(data, source_files, prepared):
     data.save_memory_snapshot(database)
 
 
+def _upgrade_database(data, database):
+    if database.schema_version(recover=True) == SCHEMA_VERSION:
+        return
+    identity = database.identity()
+    signature = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
+    folder = data.control / "sauvegardes"
+    folder.mkdir(parents=True, exist_ok=True)
+    output = folder / f"memoire-sqlite-v1-{signature}.sqlite3"
+    if not output.exists():
+        with tempfile.TemporaryDirectory(dir=data.control, prefix=".anna-version-") as temporary:
+            snapshot = Path(temporary) / DATABASE_NAME
+            database.backup(snapshot)
+            _replace_durably(snapshot, output)
+    saved = MemoryDatabase(output)
+    saved.verify()
+    if saved.identity() != identity or saved.schema_version() != 1:
+        raise OSError("La sauvegarde de la mémoire v1 ne correspond pas à la base à mettre à jour.")
+    database.upgrade()
+
+
 def prepare_memory(data, confirm):
     """Prépare une installation neuve, restaure sa copie portable ou propose l’import."""
     with data.lock:
@@ -124,6 +144,7 @@ def prepare_memory(data, confirm):
         if working.path.is_file():
             # SQLite peut avoir un journal à reprendre après un arrêt brutal.
             working.identity(recover=True)
+            _upgrade_database(data, working)
             data.mark_memory_migrated()
             return True
 
@@ -145,7 +166,9 @@ def prepare_memory(data, confirm):
             prepared = Path(folder) / DATABASE_NAME
             portable = data.path(DATABASE_NAME)
             if portable.is_file():
+                copy = MemoryDatabase(prepared)
                 MemoryDatabase(portable).backup(prepared)
+                _upgrade_database(data, copy)
             else:
                 _import_database(data, _read_sources(data), prepared)
             data.activate_memory(prepared)

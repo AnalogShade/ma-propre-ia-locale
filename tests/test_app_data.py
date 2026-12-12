@@ -202,6 +202,7 @@ def test_settings_menu_can_save_before_migration(monkeypatch):
     tk = pytest.importorskip("tkinter")
     from gui import AnnaGUI
     from ui import neon_theme as neon
+    from ui.speech_language import SpeechLanguagePicker
 
     try:
         root = tk.Tk()
@@ -219,7 +220,8 @@ def test_settings_menu_can_save_before_migration(monkeypatch):
     try:
         root.withdraw()
         neon.install(root)
-        old_settings = put(storage.project / "data/settings.json", '{"history_context_size": 10}')
+        legacy = {"history_context_size": 10, "stt_prefer_quebec_french": True}
+        old_settings = put(storage.project / "data/settings.json", json.dumps(legacy))
         assert storage.legacy_pending
 
         app = AnnaGUI.__new__(AnnaGUI)
@@ -236,6 +238,17 @@ def test_settings_menu_can_save_before_migration(monkeypatch):
         assert "Dictée vocale (STT)" in labels and "Synthèse vocale (TTS)" in labels
         assert "Gérer automatiquement le démarrage/arrêt d'Ollama" in labels
         next(widget for widget in children(dialog) if isinstance(widget, tk.Scale)).set(17)
+        speech_preference = next(widget for widget in children(dialog) if isinstance(widget, SpeechLanguagePicker))
+        assert speech_preference.get_language() == "fr"
+        for query, language in (
+            ("français québécois", "fr"), ("español", "es"), ("한국어", "ko"), ("en-CA", "en"), ("Automatique", None),
+        ):
+            speech_preference.set(query)
+            assert speech_preference.get_language() == language
+        speech_preference.set("langue inconnue")
+        with pytest.raises(ValueError, match="Sélectionnez une langue"):
+            speech_preference.get_language()
+        speech_preference.set("español")
 
         button(dialog, "Conversation…").invoke()
         conversation = next(widget for widget in children(dialog) if isinstance(widget, tk.Toplevel))
@@ -244,10 +257,23 @@ def test_settings_menu_can_save_before_migration(monkeypatch):
         button(dialog, "✓ Enregistrer").invoke()
 
         assert SettingsManager().get_setting("history_context_size") == 17
+        assert SettingsManager().get_preferred_speech_language() == "es"
+        assert "stt_prefer_quebec_french" not in SettingsManager().settings
         assert SettingsManager().get_conversation_preferences().style == "Réponses concises"
-        assert old_settings.read_text(encoding="utf-8") == '{"history_context_size": 10}'
+        assert json.loads(old_settings.read_text(encoding="utf-8")) == legacy
     finally:
         root.destroy()
+
+
+def test_speech_language_defaults_to_automatic_and_can_clear_the_legacy_preference(tmp_path):
+    settings = SettingsManager(tmp_path / "settings.json")
+    assert settings.get_preferred_speech_language() is None
+    settings.set_setting("stt_prefer_quebec_french", True)
+    assert settings.get_preferred_speech_language() == "fr"
+    settings.set_preferred_speech_language(None)
+    reloaded = SettingsManager(settings.file_path)
+    assert reloaded.get_preferred_speech_language() is None
+    assert reloaded.settings == {"stt_preferred_language": None}
 
 
 def test_data_settings_show_the_working_sqlite_path(monkeypatch):

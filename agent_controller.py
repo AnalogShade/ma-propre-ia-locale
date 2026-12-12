@@ -209,8 +209,11 @@ class AgentController:
                 if on_start_callback:
                     on_start_callback()
                 response = asyncio.run(self.conversation.explicit_reply(turn))
-                self.memory.add_message("assistant", response)
-                return {"type": "ai_response", "content": response}
+                if not response.followup:
+                    self.memory.add_message("assistant", response.text)
+                    return {"type": "ai_response", "content": response.text}
+                turn = turn.after_memory(response)
+                on_start_callback = None
             original_system_prompt = self.engine.system_prompt
             try:
                 return self._respond_to_message(

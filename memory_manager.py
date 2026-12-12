@@ -30,6 +30,9 @@ class MemoryChange:
     search_terms: tuple[str, ...] = ()
     evidence: str = ""
     evidence_quotes: tuple[tuple[str, str], ...] = ()
+    nature: str = ""
+    scope: str = ""
+    operation: str = "record"
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,7 @@ class MemoryManager:
         self._summary_path = self._legacy_summary_path.with_suffix(".json")
         self._unreadable = set()
         self._generation = 0
+        self._summary_epoch = 0
         self.history = []
         self.user_profile = {}
         self.assistant_profile = {}
@@ -111,10 +115,7 @@ class MemoryManager:
     def _save_file(self, path, data):
         if self._database is not None:
             storage.path(path, write=True)
-            if path in self._profile_paths.values():
-                self._database.write_collection(path.name, data)
-            else:
-                self._database.write_document(path.name, data)
+            self._database.write_document(path.name, data)
             return
         if path in self._unreadable:
             raise OSError(f"{path.name} est illisible. Sa copie d’origine est conservée.")
@@ -131,6 +132,11 @@ class MemoryManager:
                 } if isinstance(metadata, dict) else {}
                 self._set_category(category, data)
 
+            self._summary_epoch = max(
+                (record.get("summary_reset", 0)
+                 for scope in self._metadata.values() for record in scope.values()
+                 if type(record.get("summary_reset")) is int), default=0,
+            )
             self._summary = self._load_file(self._summary_path, {})
             if not self._summary:
                 try:
@@ -186,16 +192,24 @@ class MemoryManager:
     def sources(self):
         """Retourne un instantané utilisable pendant qu’un autre fil enregistre un souvenir."""
         with self._lock:
+            superseded = self._superseded_sources()
             index = {
                 category: {
                     key: {
-                        "terms": tuple(term for term in record["search_terms"] if isinstance(term, str)),
+                        "terms": tuple(term for term in record.get("search_terms", ()) if isinstance(term, str))
+                        if isinstance(record.get("search_terms"), (list, tuple)) else (),
                         "evidence": record.get("evidence", ""),
                         "message_id": record.get("message_id", 0),
                         "source_turn": record.get("source_turn"),
                         "explicit": record.get("explicit"),
                         "evidence_quotes": record.get("evidence_quotes", ()),
-                    } for key, record in scope.items() if isinstance(record.get("search_terms"), (list, tuple))
+                        "nature": record.get("nature", ""),
+                        "scope": record.get("scope", ""),
+                        "withdrawn": record.get("withdrawn", False),
+                        "superseded": category in (EPISODES, PERSPECTIVES)
+                        and type(record.get("message_id")) is int
+                        and record.get("message_id") in superseded,
+                    } for key, record in scope.items()
                 } for category, scope in self._metadata.items()
             }
             return {
@@ -269,24 +283,33 @@ class MemoryManager:
             if self._database is not None:
                 storage.path(self._history_path, write=True)
                 self._database.finish_pending(message_id)
-            for row in self.history:
-                if row["message_id"] == message_id and row.pop("pending_learning", None):
-                    if self._database is None:
-                        self._save_history()
-                    return
+            self._finish_pending_in_history(message_id)
 
-    def apply_changes(self, changes: list[MemoryChange], message_id: int, *, explicit: bool):
+    def _finish_pending_in_history(self, message_id):
+        for row in self.history:
+            if row["message_id"] == message_id and row.pop("pending_learning", None):
+                if self._database is None:
+                    self._save_history()
+                return
+
+    def apply_changes(self, changes: list[MemoryChange], message_id: int, *, explicit: bool, finish_pending=False):
         """Valide l’ordre des modifications et confirme uniquement les écritures terminées."""
         applied = []
         failed = False
+        staged, updates, versions, purges = [], [], [], []
         with self._lock:
+            source = next((row for row in reversed(self.history) if row["message_id"] == message_id), None)
+            if not explicit and message_id in self._superseded_sources():
+                changes = []
             for category, path in self._profile_paths.items():
                 scoped = [change for change in changes if change.category == category]
                 if not scoped:
                     continue
-                data = dict(self._data_for(category))
-                metadata = dict(self._metadata[category])
+                old_data, old_metadata = self._data_for(category), self._metadata[category]
+                data, metadata = dict(old_data), dict(old_metadata)
                 committed = []
+                touched = set()
+                invalidates_summary = False
                 for change in scoped:
                     key = canonical_key(category, change.key, change.value or "")
                     if not key or (change.value is not None and not change.value.strip()):
@@ -302,7 +325,8 @@ class MemoryManager:
                     if category == FACTS and change.key != key and change.key in metadata:
                         key = change.key
                         aliases = [key] if key in data else []
-                    previous = metadata.get(key, {})
+                    previous_key = key if key in data or key in metadata or not aliases else aliases[0]
+                    previous = metadata.get(previous_key, {})
                     revision = previous.get("message_id")
                     if isinstance(revision, int) and revision >= message_id:
                         continue
@@ -310,25 +334,68 @@ class MemoryManager:
                         continue
 
                     previous_value = data.get(key, data.get(aliases[0]) if aliases else None)
+                    changed_value = previous_value is not None and self._value(previous_value) != change.value
+                    if previous_value is not None and change.scope and change.scope != (previous.get("scope") or "durable"):
+                        continue
+                    if previous_value is not None and change.nature == "hypothesis" and previous.get("nature") != "hypothesis":
+                        continue
+                    if previous_value is not None and previous.get("explicit") and not explicit:
+                        # Une répétition automatique ne devient pas une nouvelle source d'autorité.
+                        if not changed_value or change.operation not in ("correct", "withdraw"):
+                            continue
+                    is_forget = change.value is None and change.operation != "withdraw"
+                    if changed_value and not is_forget:
+                        versions.append((path.name, key, previous_value, previous))
+                    if is_forget:
+                        purges.append((path.name, key))
                     for alias in aliases:
                         data.pop(alias)
-                    record = {**previous, "message_id": message_id, "explicit": explicit}
-                    source = next((row for row in reversed(self.history) if row["message_id"] == message_id), None)
+                    record = {**previous, "message_id": message_id,
+                              "explicit": explicit or change.operation == "correct"}
                     if source is not None:
                         record["source_turn"] = {
                             field: source[field] for field in ("role", "timestamp", "session_id") if field in source
                         }
                     else:
                         record.pop("source_turn", None)
-                    if change.value is None:
-                        record.update(blocked=True, hidden_through=message_id)
+                    supporting = {
+                        item for item in previous.get("supporting_turns", ()) if type(item) is int
+                    }
+                    if isinstance(revision, int) and previous_value is not None:
+                        supporting.add(revision)
+                    if changed_value or change.value is None:
+                        invalidates_summary = True
+                        record["summary_reset"] = message_id
+                        if supporting:
+                            record["superseded_sources"] = sorted(supporting | set(record.get("superseded_sources", ())))
+                        supporting.clear()
+                    if supporting:
+                        record["supporting_turns"] = sorted(supporting)
+                    else:
+                        record.pop("supporting_turns", None)
+                    if change.nature:
+                        record["nature"] = change.nature
+                    if change.scope:
+                        record["scope"] = change.scope
+                    record["withdrawn"] = change.operation == "withdraw"
+                    if record["withdrawn"]:
+                        record["blocked"] = True
+                        if previous_value is not None:
+                            data[key] = previous_value
+                        if change.evidence_quotes:
+                            record["withdrawal_evidence"] = [text for _, text in change.evidence_quotes]
+                    elif change.value is None:
+                        record["blocked"] = True
+                        record["hidden_through"] = message_id
                         record.pop("search_terms", None)
                         record.pop("evidence", None)
                         record.pop("evidence_quotes", None)
+                        record.pop("withdrawal_evidence", None)
                         if isinstance(revision, int) and not previous.get("blocked"):
                             record["hidden_source"] = revision
                     else:
                         record["blocked"] = False
+                        record.pop("withdrawal_evidence", None)
                         record["search_terms"] = change.search_terms
                         if change.evidence:
                             record["evidence"] = change.evidence
@@ -342,23 +409,52 @@ class MemoryManager:
                             record.pop("evidence_quotes", None)
                         data[key] = self._fact_value(previous_value, change.value) if category in _FACT_SCOPES else change.value
                     metadata[key] = record
+                    touched.update((*aliases, key))
                     committed.append(MemoryChange(
                         category, key, change.value, change.search_terms, change.evidence, change.evidence_quotes,
+                        change.nature, change.scope, change.operation,
                     ))
 
                 if committed:
+                    staged.append((category, path, data, metadata, committed, invalidates_summary))
+                    updates.extend(
+                        (path.name, key, (old_data.get(key), old_metadata.get(key)), (data.get(key), metadata.get(key)))
+                        for key in sorted(touched)
+                    )
+            if self._database is not None and (staged or finish_pending):
+                try:
+                    storage.path(self._history_path, write=True)
+                    discard = (self._summary_path.name, self._legacy_summary_path.name) if any(
+                        item[-1] for item in staged
+                    ) else ()
+                    if not self._database.commit_memories(
+                        updates, superseded=versions, forgotten=purges, message_id=message_id,
+                        finish_pending=finish_pending, discard=discard,
+                    ):
+                        return [], False
+                except OSError as exc:
+                    print(f"[Mémoire] Révision SQLite non enregistrée ({exc}).")
+                    return [], True
+
+            corrected = False
+            for category, path, data, metadata, committed, invalidated in staged:
+                if self._database is None:
                     try:
                         self._save_file(path, {**data, _METADATA_KEY: metadata})
                     except OSError as exc:
                         print(f"[Mémoire] Sauvegarde de {path.name} impossible ({exc}).")
                         failed = True
-                    else:
-                        self._set_category(category, data)
-                        self._metadata[category] = metadata
-                        applied.extend(committed)
+                        continue
+                self._set_category(category, data)
+                self._metadata[category] = metadata
+                applied.extend(committed)
+                corrected |= invalidated
             self._last_id = max(self._last_id, message_id)
-            if any(change.value is None for change in applied):
+            if corrected:
                 self._generation += 1
+                self._summary_epoch = max(self._summary_epoch, message_id)
+            if finish_pending and not failed:
+                self._finish_pending_in_history(message_id)
         return applied, failed
 
     @staticmethod
@@ -420,7 +516,7 @@ class MemoryManager:
         return [row for row in self.history if row["message_id"] > self._session_start]
 
     def _visible_history(self, rows=None):
-        hidden_sources = {
+        hidden_sources = self._superseded_sources() | {
             record["hidden_source"] for scope in self._metadata.values() for record in scope.values()
             if isinstance(record.get("hidden_source"), int)
         }
@@ -434,6 +530,14 @@ class MemoryManager:
                 user_message_hidden = not visible
             if visible and not (role == "assistant" and user_message_hidden):
                 yield row
+
+    def _superseded_sources(self):
+        return {
+            number
+            for metadata in self._metadata.values() for record in metadata.values()
+            for number in record.get("superseded_sources", ())
+            if type(number) is int
+        }
 
     def _visible_text(self, text, role, message_id):
         for category, metadata in self._metadata.items():
@@ -455,18 +559,25 @@ class MemoryManager:
         return True
 
     def _summary_cursor(self):
+        if not self._summary_current():
+            return 0
         through = self._summary.get("through")
         return through if isinstance(through, int) else 0
 
+    def _summary_current(self):
+        epoch = self._summary.get("memory_epoch", 0)
+        return type(epoch) is int and epoch >= self._summary_epoch
+
     def compressed_context(self):
         with self._lock:
-            if self._session_start is not None and self._summary_cursor() <= self._session_start:
+            cursor = self._summary_cursor()
+            if not self._summary_current() or (self._session_start is not None and cursor <= self._session_start):
                 return ""
             text = self._summary.get("text", "")
             if not isinstance(text, str):
                 return ""
             return "\n".join(
-                line for line in text.splitlines() if self._visible_text(line, None, self._summary_cursor())
+                line for line in text.splitlines() if self._visible_text(line, None, cursor)
             ).strip()
 
     def summary_batch(self, context_size):
@@ -499,7 +610,7 @@ class MemoryManager:
         with self._lock:
             if batch.generation != self._generation or batch.through <= self._summary_cursor():
                 return
-            state = {"text": summary, "through": batch.through}
+            state = {"text": summary, "through": batch.through, "memory_epoch": self._summary_epoch}
             self._save_file(self._summary_path, state)
             self._summary = state
 

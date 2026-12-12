@@ -8,7 +8,7 @@ from uuid import uuid4
 
 
 DATABASE_NAME = "memory.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -34,6 +34,17 @@ CREATE TABLE documents (name TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE legacy_sources (name TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
 """
 
+_VERSION_TABLE = """
+CREATE TABLE memory_versions (
+    collection TEXT NOT NULL,
+    key TEXT NOT NULL,
+    superseded_at INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    revision TEXT,
+    PRIMARY KEY(collection, key, superseded_at)
+)
+"""
+
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False)
@@ -56,6 +67,7 @@ class MemoryDatabase:
     @contextmanager
     def _write(self):
         with self._connect(write=True) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             yield connection
             self._set_state(connection, "revision", self._get_state(connection, "revision", 0) + 1)
             self._set_state(connection, "commit", uuid4().hex)
@@ -68,6 +80,7 @@ class MemoryDatabase:
             with closing(sqlite3.connect(database.path)) as connection:
                 connection.executescript(_SCHEMA)
                 with connection:
+                    connection.execute(_VERSION_TABLE)
                     connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     database._set_state(connection, "identity", uuid4().hex)
                     database._set_state(connection, "revision", 0)
@@ -97,11 +110,27 @@ class MemoryDatabase:
     def _set_state(connection, key, value):
         connection.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, _encode(value)))
 
+    def schema_version(self, *, recover=False):
+        with self._connect(write=recover) as connection:
+            return self._check_version(connection)
+
+    @staticmethod
+    def _check_version(connection):
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (1, SCHEMA_VERSION):
+            raise OSError(f"Version de la base mémoire incompatible ({version}).")
+        return version
+
+    def upgrade(self):
+        """Ajoute l’historique des révisions après sauvegarde de la base v1."""
+        with self._write() as connection:
+            if self._check_version(connection) == 1:
+                connection.execute(_VERSION_TABLE)
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
     def identity(self, *, recover=False):
         with self._connect(write=recover) as connection:
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION:
-                raise OSError(f"Version de la base mémoire incompatible ({version}).")
+            self._check_version(connection)
             identity = self._get_state(connection, "identity")
             revision = self._get_state(connection, "revision")
             commit = self._get_state(connection, "commit")
@@ -188,13 +217,18 @@ class MemoryDatabase:
 
     def finish_pending(self, message_id):
         with self._write() as connection:
-            row = connection.execute(
-                "SELECT payload FROM messages WHERE id = ? AND pending = 1", (message_id,),
-            ).fetchone()
-            if row:
-                message = json.loads(row[0])
-                message.pop("pending_learning", None)
-                self._insert_message(connection, message)
+            self._finish_pending(connection, message_id)
+
+    def _finish_pending(self, connection, message_id):
+        row = connection.execute(
+            "SELECT payload FROM messages WHERE id = ? AND pending = 1", (message_id,),
+        ).fetchone()
+        if not row:
+            return False
+        message = json.loads(row[0])
+        message.pop("pending_learning", None)
+        self._insert_message(connection, message)
+        return True
 
     def read_collection(self, name):
         values = {}
@@ -227,9 +261,37 @@ class MemoryDatabase:
             ],
         )
 
-    def write_collection(self, name, data):
+    def commit_memories(self, updates, *, superseded, forgotten, message_id, finish_pending=False, discard=()):
+        """Valide ensemble les fiches, les anciennes valeurs et la fin du tour différé."""
         with self._write() as connection:
-            self._replace_collection(connection, name, data)
+            if finish_pending and not self._finish_pending(connection, message_id):
+                return False
+            for name, key, previous, updated in updates:
+                row = connection.execute(
+                    "SELECT value, revision FROM memories WHERE collection = ? AND key = ?", (name, key),
+                ).fetchone() or (None, None)
+                stored = [json.loads(part) if part is not None else None for part in row]
+                if stored != json.loads(_encode(previous)):
+                    raise OSError("Une fiche mémoire a changé pendant la préparation de sa révision.")
+                value, revision = (_encode(part) if part is not None else None for part in updated)
+                if value is None and revision is None:
+                    connection.execute("DELETE FROM memories WHERE collection = ? AND key = ?", (name, key))
+                    continue
+                connection.execute(
+                    """INSERT INTO memories VALUES (?, ?, (
+                           SELECT COALESCE(MAX(position) + 1, 0) FROM memories WHERE collection = ?
+                       ), ?, ?) ON CONFLICT(collection, key) DO UPDATE SET
+                           value = excluded.value, revision = excluded.revision""",
+                    (name, key, name, value, revision),
+                )
+            connection.executemany(
+                "INSERT INTO memory_versions VALUES (?, ?, ?, ?, ?)",
+                [(name, key, message_id, _encode(value), _encode(revision))
+                 for name, key, value, revision in superseded],
+            )
+            connection.executemany("DELETE FROM memory_versions WHERE collection = ? AND key = ?", forgotten)
+            connection.executemany("DELETE FROM documents WHERE name = ?", ((name,) for name in discard))
+            return True
 
     def read_document(self, name, default):
         with self._connect() as connection:

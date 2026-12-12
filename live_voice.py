@@ -291,6 +291,8 @@ class LiveVoiceSession:
                     length_ms=round(1000 * len(phrase) / self._stt.sample_rate),
                     segments=result.segments, rejected=result.rejected,
                     max_no_speech=result.max_no_speech, min_log_probability=result.min_log_probability,
+                    detected_language=result.detected_language, language_probability=result.language_probability,
+                    language=result.language,
                 )
                 if self._stopped.is_set():
                     return
@@ -326,13 +328,7 @@ class LiveVoiceSession:
         generation_finished = False
         try:
             recalled = self._conversation.context_for(turn) if turn is not None and not turn.intent.explicit else None
-            context = [
-                {"role": message["role"], "content": message["content"]}
-                for message in (recalled.history if recalled is not None else self._memory.get_context(10))
-                if message.get("role") in ("user", "assistant")
-                and isinstance(message.get("content"), str)
-                and message["content"].strip()
-            ]
+            context = self._voice_messages(recalled.history if recalled is not None else self._memory.get_context(10))
             if recalled is not None:
                 self.events.put(("trace", (
                     f"[Direct vocal] {turn.model} · Consignes de dialogue · "
@@ -406,19 +402,24 @@ class LiveVoiceSession:
         model_name = turn.model if turn is not None else self._engine.model
 
         async def generate() -> None:
+            voice_context, memory_context = context, recalled
             if turn is not None and turn.intent.explicit:
-                text = await self._conversation.explicit_reply(turn)
-                if not reply.cancelled.is_set():
-                    reply.phrases.put(_SpokenPhrase(text))
-                return
+                response = await self._conversation.explicit_reply(turn)
+                if reply.cancelled.is_set():
+                    return
+                if not response.followup:
+                    reply.phrases.put(_SpokenPhrase(response.text))
+                    return
+                memory_context = self._conversation.context_for(turn.after_memory(response))
+                voice_context = self._voice_messages(memory_context.history)
             pending = ""
             options = {"adaptive_pacing": True} if reply.adaptive_pacing else {}
-            if recalled is None:
+            if memory_context is None:
                 assistant_name = self._memory.assistant_profile.get("nom", "Anna")
             else:
-                assistant_name = recalled.assistant_name
-                options["memory_prompt"] = recalled.voice_prompt()
-            stream = self._engine.stream_voice_response(context, assistant_name, model_name, **options)
+                assistant_name = memory_context.assistant_name
+                options["memory_prompt"] = memory_context.voice_prompt()
+            stream = self._engine.stream_voice_response(voice_context, assistant_name, model_name, **options)
             async with aclosing(stream):
                 async for text in stream:
                     if reply.cancelled.is_set():
@@ -436,6 +437,15 @@ class LiveVoiceSession:
 
         if not cancelled():
             await self._run_until_cancelled(generate(), cancelled)
+
+    @staticmethod
+    def _voice_messages(history):
+        return [
+            {"role": message["role"], "content": message["content"]}
+            for message in history
+            if message.get("role") in ("user", "assistant")
+            and isinstance(message.get("content"), str) and message["content"].strip()
+        ]
 
     @staticmethod
     async def _run_until_cancelled(operation: Coroutine, cancelled: Callable[[], bool]) -> bool:

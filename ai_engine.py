@@ -15,7 +15,7 @@ from config import (
     VISION_IMAGE_LARGE_THRESHOLD_PX, VISION_MODEL_HEAVY_THRESHOLD_RATIO,
     VISION_HIGH_RISK_RATIO_THRESHOLD, VISION_LOW_VRAM_THRESHOLD_GB, OLLAMA_REQUEST_TIMEOUT_SECONDS
 )
-from memory_rules import MEMORY_CATEGORIES
+from memory_rules import MEMORY_CATEGORIES, MEMORY_NATURES, MEMORY_OPERATIONS, MEMORY_SCOPES, MemoryPlan
 from settings_manager import SettingsManager
 from web_research import WEB_ROUTE_FORMAT, WEB_ROUTING_RULES, WebEvidence, WebRequest, chat_without_thinking, research_web
 
@@ -23,6 +23,7 @@ from web_research import WEB_ROUTE_FORMAT, WEB_ROUTING_RULES, WebEvidence, WebRe
 _MEMORY_FORMAT = {
     "type": "object",
     "properties": {
+        "followup": {"type": "string", "description": "Extrait exact de la demande indépendante dans le même message, ou chaîne vide."},
         "memories": {
             "type": "array",
             "maxItems": 6,
@@ -35,13 +36,17 @@ _MEMORY_FORMAT = {
                     "evidence": {"type": "string", "description": "Extrait exact de la source. Pour assistant_perspectives, cite Anna. Pour conversation_episodes, cite le message humain."},
                     "target": {"type": "string"},
                     "search_terms": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                    "nature": {"enum": list(MEMORY_NATURES)},
+                    "scope": {"enum": list(MEMORY_SCOPES)},
+                    "frame": {"type": "string"},
+                    "operation": {"enum": list(MEMORY_OPERATIONS)},
                 },
                 "required": ["category", "key", "value", "evidence", "target", "search_terms"],
                 "additionalProperties": False,
             },
         },
     },
-    "required": ["memories"],
+    "required": ["memories", "followup"],
     "additionalProperties": False,
 }
 
@@ -953,11 +958,20 @@ Un champ evidence doit citer mot pour mot le passage qui soutient ce fait préci
 Si une phrase attribue des traits aux deux personnes, produis deux objets avec deux citations distinctes.
 Une couleur de cheveux appréciée est un goût et ne décrit pas la personne.
 
+Donne la nature (fact, preference, convention, hypothesis, perspective, episode) et la portée
+(durable, fiction, turn). Une question, une interprétation ou une répétition par Anna n'établit
+aucun fait sur l'humain, même si l'humain mentionne ce qu'Anna a dit. Une émotion, une hésitation ou une prise de position sur le tour a
+la portée turn. Un rôle proposé ou joué dans une histoire relève de fiction. Pour une
+fiction nommée, frame contient son nom exact dans le message. Un détail durable d'un récit
+nommé va dans long_term_facts avec scope fiction. Une scène coécrite peut aussi former un épisode.
+Les éléments fictionnels ne modifient aucun portrait réel.
+
 Action auto : pour le même échange, examine indépendamment ces trois possibilités.
 - Dans reponse_anna, repère un goût précis, un jugement motivé ou un point de vue à la
   première personne, même quand elle répond à une question. Produis assistant_perspectives, avec un
   extrait exact d'Anna dans evidence et dans value. Écarte les politesses, les offres de service,
-  les émotions du moment, l'écho de l'avis de l'humain et les répliques de personnages fictifs.
+   les émotions du moment, les réactions à la demande du tour, l'écho de l'avis de l'humain
+   et les répliques de personnages fictifs.
 - Si les deux ont discuté d'une idée singulière, d'une découverte ou d'un événement important,
   produis aussi conversation_episodes. Dans key, donne un titre précis. Dans evidence, copie un
   extrait de message, les mots de l'humain. Dans value, copie un extrait de reponse_anna. Ces deux champs contiennent des
@@ -965,7 +979,11 @@ Action auto : pour le même échange, examine indépendamment ces trois possibil
 - Dans message, classe les déclarations durables sur l'humain, l'avatar ou les projets. Écarte les
   états passagers, les commandes, les suppositions et les anecdotes sur des tiers. Une préférence
   niée peut être réelle (« je n'aime plus... »). Une demande de vie privée n'est jamais un fait.
-  Lors d'une correction, conserve la nouvelle valeur et cite la correction.
+   Si l'humain corrige clairement une fiche de known, utilise operation correct, son id dans
+   target, la nouvelle valeur et un extrait de sa correction. S'il conteste le souvenir ou
+   demande de le laisser de côté, utilise operation withdraw avec cet id, value vide et la
+   citation correspondante. Si le sujet est incertain, garde la fiche. Pour les autres
+   propositions, utilise operation record.
 Pour toutes les catégories, l'heure qu'il est et les salutations liées au moment sont passagères.
 
 Exemple auto : message = « J'aimerais écrire une histoire où une gare ne s'ouvre que la nuit. »
@@ -990,10 +1008,16 @@ des yeux utilise yeux et pour le prénom utilise prénom. Une convention de proj
 Pour un nouveau souvenir, target est une chaîne vide. Dans les profils, value est la valeur seule.
 Pour long_term_facts, value est une phrase autonome et attribuée. Ne complète aucun détail absent.
 assistant_perspectives et conversation_episodes s'enrichissent par auto et se retirent par forget.
+Pour une demande mémoire explicite accompagnée d'une autre demande qui mérite une réponse,
+copie dans followup les mots exacts de cette autre demande, sans la commande mémoire.
+La nouvelle valeur citée dans evidence fait partie de la correction. Une question sur
+cette valeur est une autre demande. Une simple
+formule de politesse ou une demande de confirmer la sauvegarde reste dans l'action mémoire.
+Laisse followup vide pour un tour auto ou si la seule demande concerne la gestion de la mémoire.
 Garde le sens précis : « je joue du violon, c'est mon instrument préféré » donne une préférence
 pour le violon, pas seulement un loisir. Dans search_terms donne quelques mots français précis
 qu'une question future pourrait employer, comme instrument, musique et violon pour cet exemple.
-Réponds avec {"memories": []} si aucun souvenir ne convient.
+Réponds avec {"memories": [], "followup": ""} si rien ne convient.
 """
         data = {"action": action, "message": message[:4000], "known": known}
         if action == "auto":
@@ -1006,13 +1030,19 @@ Réponds avec {"memories": []} si aucun souvenir ne convient.
         result = json.loads(content)
         if not isinstance(result, dict) or not isinstance(result.get("memories"), list):
             raise ValueError("Plan de mémoire invalide")
-        return result["memories"][:6]
+        followup = result.get("followup")
+        if not isinstance(followup, str):
+            followup = ""
+        return MemoryPlan(result["memories"][:6], followup)
 
     async def summarize_memory(self, previous, messages, model_name):
         """Consolide les échanges anciens avec leurs rôles, dans un résumé de taille bornée."""
         prompt = """Résume le contexte des échanges pour un futur tour de conversation.
 Fusionne l'ancien résumé et les nouveaux messages JSON. Retourne au plus 180 mots en puces.
 Garde les décisions, les préférences établies de l'humain et le contexte de projet durable.
+Respecte les corrections et la portée de chaque élément. Attribue toute hypothèse à son auteur.
+Les paroles d'Anna prouvent ce qu'elle a exprimé. Appuie les faits sur l'humain ou sur
+une décision clairement adoptée par lui. Garde les décisions d'un récit dans ce récit.
 Élimine les répétitions, le bavardage, les descriptions génériques du rôle d'Anna, les commandes
 et les exemples fictifs. Attribue les faits à leur propriétaire et nomme le sujet précis de chaque puce. N'invente rien.
 Écarte l'heure qu'il était et les salutations. Date les événements si une date est établie dans les échanges.
