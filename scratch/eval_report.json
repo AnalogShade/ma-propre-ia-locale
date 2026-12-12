@@ -1,0 +1,90 @@
+{
+  "model": "gemma4:latest",
+  "test_dir": "C:\\Users\\Utilisateur\\Documents\\Dev\\ma propre ia locale\\scratch\\test_web_project",
+  "steps": [
+    {
+      "name": "TEST 1 : Création projet",
+      "duration": 80.57655763626099,
+      "create_blocks_count": 3,
+      "files_created": [
+        "index.html",
+        "style.css",
+        "app.js"
+      ],
+      "files_on_disk": [
+        "app.js",
+        "index.html",
+        "style.css"
+      ],
+      "raw_response_preview": "<details>\n<summary>📋 Plan d'action technique proposé (Clique pour déplier)</summary>\n\n*   **Fichiers ciblés :** `index.html`, `style.css`, `app.js`\n*   **Objectif :** Créer un projet web complet d'une application de gestion de tâches (To-Do List) fonctionnelle et stylisée.\n*   **Étapes de modificati"
+    },
+    {
+      "name": "TEST 2 : Navigation",
+      "duration": 49.51787829399109,
+      "response_preview": "Selon l'état système, voici les informations demandées.\n\n### Fichiers disponibles dans le projet\n\nLes fichiers actuellement disponibles dans le répertoire `C:\\Users\\Utilisateur\\Documents\\Dev\\ma propre ia locale\\scratch\\test_web_project` sont :\n\n1.  `app.js`\n2.  `index.html`\n3.  `style.css`\n\n### Contenu de `app.js`\n\n`app.js` est le script JavaScript qui gère la logique interactive de la Todo List. "
+    },
+    {
+      "name": "TEST 3 : Modification standard",
+      "duration": 41.59106397628784,
+      "edit_blocks_count": 1,
+      "blocks": [
+        {
+          "target_file": "app.js",
+          "exact_in_file": true,
+          "apply_ok": true,
+          "apply_msg": "La modification a été appliquée avec succès.",
+          "search_content": "        if (taskText === '') {\n            alert('Veuillez entrer une tâche !');\n            return;\n        }",
+          "replace_content": "        if (taskText === '') {\n            alert('Veuillez entrer une tâche !');\n            return;\n        }\n\n        if (taskText.length < 3) {\n            alert('La tâche doit contenir au moins 3 caractères');\n            return;\n        }"
+        }
+      ]
+    },
+    {
+      "name": "CAS 4.1 : Tabulations",
+      "blocks": [
+        {
+          "exact_in_file": false,
+          "has_tabs": false,
+          "has_spaces": true,
+          "apply_ok": false,
+          "apply_msg": "Le bloc de code à remplacer (SEARCH) n'a pas été trouvé dans le fichier. Modification annulée.",
+          "search_content": "        const taskText = taskInput.value.trim();\n\n        if (taskText === '') {\n            alert('Veuillez entrer une tâche !');\n            return;\n        }"
+        },
+        {
+          "exact_in_file": true,
+          "has_tabs": true,
+          "has_spaces": false,
+          "apply_ok": true,
+          "apply_msg": "La modification a été appliquée avec succès.",
+          "search_content": "\tif (operation === 'add') {\n\t\treturn a + b;\n\t}\n\treturn 0;"
+        }
+      ]
+    },
+    {
+      "name": "CAS 4.2 : Fichier non ouvert au préalable",
+      "opened_files_after": [
+        "config.js"
+      ],
+      "blocks": [
+        {
+          "exact_in_file": true,
+          "apply_ok": true,
+          "apply_msg": "La modification a été appliquée avec succès.",
+          "search_content": "    debugMode: false",
+          "replace_content": "    debugMode: true"
+        }
+      ]
+    },
+    {
+      "name": "CAS 4.3 : Guillemets et ligne unique",
+      "blocks": [
+        {
+          "exact_in_file": true,
+          "apply_ok": true,
+          "apply_msg": "La modification a été appliquée avec succès.",
+          "search_content": "const welcomeMessage = 'Bienvenue sur notre site web !';",
+          "replace_content": "const welcomeMessage = 'Bienvenue sur la plateforme !';"
+        }
+      ]
+    }
+  ]
+}

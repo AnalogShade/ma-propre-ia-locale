@@ -1,0 +1,47 @@
+{
+  "llama3:latest": {
+    "chat_time": 11.38,
+    "chat_output_sample": "Bonjour Louis! Je m'appelle Anna, et mes cheveux sont bleus, comme tu sais déjà!",
+    "persona_ok": true,
+    "json_routing_ok": true,
+    "json_routing_time": 6.39,
+    "code_patch_ok": true,
+    "code_patch_time": 8.77
+  },
+  "dolphin-llama3:8b": {
+    "chat_time": 10.63,
+    "chat_output_sample": "Salut mon chéri ! Je m'appelle Anna. Mes cheveux sont bleus.",
+    "persona_ok": true,
+    "json_routing_ok": true,
+    "json_routing_time": 2.03,
+    "code_patch_ok": false,
+    "code_patch_time": 8.42
+  },
+  "gemma4:12b": {
+    "chat_time": 98.78,
+    "chat_output_sample": "<think>*   User says: \"Salut chérie ! Rappelle-moi comment tu t'appelles et quelle est la couleur de tes cheveux ?\" (Hi honey! Remind me what your name is and what color your hair is?)\n    *   Context",
+    "persona_ok": true,
+    "json_routing_ok": true,
+    "json_routing_time": 73.53,
+    "code_patch_ok": true,
+    "code_patch_time": 464.14
+  },
+  "gemma4:latest": {
+    "chat_time": 23.76,
+    "chat_output_sample": "<think>Here's a thinking process to generate the response:\n\n1.  **Analyze the Request:** The user (Louis) greets me (\"Salut chérie !\") and asks me to remind him of my name and my hair color.\n2.  **Che",
+    "persona_ok": true,
+    "json_routing_ok": true,
+    "json_routing_time": 8.31,
+    "code_patch_ok": true,
+    "code_patch_time": 17.38
+  },
+  "qwen3.6:27b": {
+    "chat_time": null,
+    "chat_output_sample": "",
+    "persona_ok": false,
+    "json_routing_ok": true,
+    "json_routing_time": 498.5,
+    "code_patch_ok": false,
+    "code_patch_time": 1876.47
+  }
+}
