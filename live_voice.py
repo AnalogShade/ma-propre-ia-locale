@@ -13,6 +13,7 @@ from uuid import uuid4
 from ai_engine import AIEngine
 from config import log_diagnostic
 from emotion_manager import detect_emotion
+from avatar_gestures import reaction_for
 from memory_manager import MemoryManager
 from settings_manager import SettingsManager
 from stt_manager import STTManager, SpeechConfirmation
@@ -382,6 +383,8 @@ class LiveVoiceSession:
                             if not reply.playback_started:
                                 reply.playback_started = True
                                 self.events.put(("state", "speaking"))
+                                if gesture := reaction_for(phrase.text):
+                                    self.events.put(("gesture", gesture))
                             # Une phrase neutre en milieu de réponse conserve l'expression affichée.
                             if emotion != previous_emotion and (previous_emotion is None or emotion != "neutral"):
                                 self.events.put(("emotion", emotion))

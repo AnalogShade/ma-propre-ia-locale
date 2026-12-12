@@ -7,6 +7,7 @@ from PIL import Image, ImageTk
 from stt_manager import STTManager
 from tts_manager import TTSManager
 from avatar_3d import Avatar3D
+from avatar_gestures import reaction_for
 from time import monotonic
 from agent_controller import AgentController
 from app_data import OUTPUT_IMAGES, storage
@@ -955,6 +956,8 @@ class AnnaGUI:
             "stopping": "Fermeture du micro…",
         }
         self.live_voice_phase = phase
+        if phase in ("interrupting", "barge_in", "stopping") and self.avatar_player:
+            self.avatar_player.react(None)
         can_interrupt = phase in ("responding", "speaking")
         self.live_interrupt_button.config(state="normal" if can_interrupt else "disabled")
         self.update_status(messages[phase])
@@ -982,6 +985,8 @@ class AnnaGUI:
                 self.append_chat(self.memory.assistant_profile.get("nom", "Anna"), text)
             elif kind == "emotion" and self.live_voice_phase != "stopping":
                 self.update_avatar(text)
+            elif kind == "gesture" and self.live_voice_phase == "speaking" and self.avatar_player:
+                self.avatar_player.react(text)
             elif kind == "trace":
                 self.append_sys_trace(text)
             elif kind == "state" and self.live_voice_phase != "stopping":
@@ -1376,7 +1381,24 @@ class AnnaGUI:
             for mode, title in (("3D", "3D animée"), ("2D", "2D · portraits PNG")):
                 self.avatar_menu.add_command(
                     label=title, command=lambda mode=mode: self._set_avatar_mode(mode, save=True))
+            self.gesture_toggle = tk.BooleanVar(value=self.settings.get_setting("avatar_gestures", True))
+            self.avatar_menu.add_separator()
+            self.avatar_menu.add_checkbutton(label="Gestes et rires 3D", variable=self.gesture_toggle,
+                                             command=self._toggle_gestures)
+            for label, name in (("Sourire", "smile"), ("Petit rire", "chuckle"), ("Rire franc", "laugh")):
+                self.avatar_menu.add_command(label="Essayer · " + label,
+                    command=lambda name=name: self.avatar_player and self.avatar_player.react(name))
+        state = "normal" if self.avatar_player and self.avatar_player.gestures else "disabled"
+        for i in range(4, 7):
+            self.avatar_menu.entryconfigure(i, state=state)
         self.avatar_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def _toggle_gestures(self):
+        enabled = self.gesture_toggle.get()
+        self.settings.set_setting("avatar_gestures", enabled)
+        if self.avatar_player:
+            self.avatar_player.gestures = enabled
+            self.avatar_player.react(None)
 
     def _sync_avatar_voice(self):
         if self.tts_manager and self.tts_manager.has_deps:
@@ -1399,6 +1421,7 @@ class AnnaGUI:
         self.avatar_tip.text = "Choisir l’avatar 2D ou 3D"
         if mode == "3D":
             self.avatar_player = Avatar3D()
+            self.avatar_player.gestures = self.settings.get_setting("avatar_gestures", True)
             self.avatar_job = self.root.after(30, self._poll_avatar)
         else:
             self.load_avatar(self.avatar_emotion)
@@ -2171,6 +2194,8 @@ Note : Shift + Entrée pour un saut de ligne."""
                     
                     emotion = result.get("emotion", "neutral")
                     self.update_avatar(emotion)
+                    if self.avatar_player:
+                        self.avatar_player.react(reaction_for(response))
                     
                     create_blocks = result.get("create_blocks", [])
                     edit_blocks = result.get("edit_blocks", [])
