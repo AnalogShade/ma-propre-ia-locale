@@ -28,12 +28,19 @@ OPTIONAL_DEPS = {
     "scipy": "scipy",
     "faster-whisper": "faster_whisper",
     "piper-tts": "piper",
+    "moderngl": "moderngl",
+    "onnx": "onnx",
     "pywebrtc-audio": "pywebrtc_audio",
     "beautifulsoup4": "bs4",
 }
 
 def is_module_installed(module_name):
     try:
+        if module_name == "onnx":
+            version = f"py{sys.version_info.major}{sys.version_info.minor}"
+            local = os.path.join(os.path.dirname(__file__), ".anna", "animation_v2", version)
+            if os.path.isfile(os.path.join(local, "onnx", "__init__.py")):
+                return True
         return importlib.util.find_spec(module_name) is not None
     except Exception:
         return False

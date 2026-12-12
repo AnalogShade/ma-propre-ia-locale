@@ -4,6 +4,6 @@ sounddevice>=0.4.6
 numpy>=1.24.0
 scipy>=1.10.0
 faster-whisper>=1.0.0
-piper-tts>=1.2.0
+-r requirements-avatar.txt
 pywebrtc-audio>=0.2.0,<0.3
 beautifulsoup4>=4.12,<5

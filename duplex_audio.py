@@ -41,6 +41,7 @@ class _PlaybackFrame:
     cancelled: threading.Event
     pcm: Optional[bytes] = None
     delivered: Optional[threading.Event] = None
+    sync: Optional[tuple] = None
 
 
 class DuplexAudio:
@@ -122,6 +123,9 @@ class DuplexAudio:
                 block.delivered.set()
             if block.pcm is not None:
                 rendered = block.pcm
+                if block.sync:
+                    mouth, track, offset = block.sync
+                    mouth.publish(timing, track, offset, frames / SAMPLE_RATE, block.cancelled)
                 break
 
         # Appliquer le volume courant même aux blocs déjà en file.
@@ -215,7 +219,7 @@ class DuplexAudio:
                 break
         return score, delay_ms if score >= _ECHO_SIMILARITY_LIMIT else None
 
-    def write(self, samples: np.ndarray, sample_rate: int, cancelled: threading.Event) -> bool:
+    def write(self, samples: np.ndarray, sample_rate: int, cancelled: threading.Event, *, mouth=None, track=None) -> bool:
         """Alimente la sortie avec une file courte pour pouvoir interrompre la lecture."""
         if sample_rate != SAMPLE_RATE:
             divisor = math.gcd(sample_rate, SAMPLE_RATE)
@@ -223,7 +227,9 @@ class DuplexAudio:
         pcm = np.clip(samples, -32768, 32767).astype(np.int16, copy=False).tobytes()
         for i in range(0, len(pcm), len(_SILENCE)):
             frame = pcm[i:i + len(_SILENCE)].ljust(len(_SILENCE), b"\x00")
-            if not self._enqueue(_PlaybackFrame(cancelled, pcm=frame)):
+            # i est un décalage en octets à 16 kHz. La piste garde les indices Piper.
+            sync = (mouth, track, (i // 2) * sample_rate / SAMPLE_RATE) if track is not None else None
+            if not self._enqueue(_PlaybackFrame(cancelled, pcm=frame, sync=sync)):
                 return False
         return True
 

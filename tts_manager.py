@@ -1,4 +1,5 @@
 import os
+from avatar_audio import MouthClock, Output, aligned_session, make_track
 import threading
 import urllib.request
 import re
@@ -76,6 +77,11 @@ class TTSManager:
             
         self.available_voices = self._scan_voices()
         self.current_voice_name = None
+        self.mouth = MouthClock()
+        self.animate = False
+        self._cancel_audio = threading.Event()
+        self._prepared = self._aligned = None
+        self._prepare_lock = threading.Lock()
         self.voice = None
         self.is_playing = False
         self.current_session = 0
@@ -178,19 +184,48 @@ class TTSManager:
             return False
             
         try:
-            self.voice = PiperVoice.load(onnx_path, config_path=json_path)
-            self.current_voice_name = voice_name
+            voice = PiperVoice.load(onnx_path, config_path=json_path)
+            with self.lock:
+                self.voice = voice
+                self.current_voice_name = voice_name
+                self._prepared = self._aligned = None
+            if self.animate:
+                self.prepare_animation()
             print(f"[TTS_MANAGER] Voix {voice_name} chargée.")
             return True
         except Exception as e:
             print(f"[TTS_MANAGER] Erreur chargement voix {voice_name}: {e}")
             return False
 
+    def prepare_animation(self):
+        """Préparer la voix hors de Tk, puis remplacer sa session sans changer de voix."""
+        if self.voice and self.voice is not self._prepared:
+            threading.Thread(target=self._prepare_voice, args=(self.voice,), daemon=True).start()
+
+    def _prepare_voice(self, voice):
+        with self._prepare_lock:
+            with self.lock:
+                if voice is not self.voice or voice is self._prepared or not self.animate:
+                    return
+                path = os.path.join(self.voices_dir, f"{self.current_voice_name}.onnx")
+            try:
+                prepared = aligned_session(path)
+            except Exception as exc:
+                print(f"[Avatar] Voix sans alignement : {exc}")
+                prepared = None
+            with self.lock:
+                if voice is self.voice:
+                    if prepared is not None:
+                        voice.session = prepared
+                        self._aligned = voice
+                    self._prepared = voice
+
     def stop(self):
         """Arrête la lecture en cours en incrémentant la session et en abortant le flux."""
         with self.lock:
             self.is_playing = False
             self.current_session += 1
+            self._cancel_audio.set()
             if self.stream:
                 try:
                     # abort() est plus radical que stop(), il coupe immédiatement
@@ -230,6 +265,11 @@ class TTSManager:
         self, text: str, *, voice=None, length_scale: Optional[float] = None,
     ) -> Iterator[tuple["np.ndarray", int]]:
         """Produit les blocs PCM de Piper, avec un facteur de durée relatif à la voix."""
+        for pcm, rate, _ in self.speech_blocks(text, voice=voice, length_scale=length_scale):
+            yield pcm, rate
+
+    def speech_blocks(self, text, *, voice=None, length_scale=None):
+        """L'audio et la piste de bouche proviennent du même appel Piper."""
         voice = self.voice if voice is None else voice
         if not voice:
             raise RuntimeError("Aucune voix Piper n’est chargée.")
@@ -240,8 +280,20 @@ class TTSManager:
                 from piper.config import SynthesisConfig
 
                 options["syn_config"] = SynthesisConfig(length_scale=voice.config.length_scale * length_scale)
+            # Attend uniquement sur le fil de synthèse si la première phrase arrive tôt.
+            if self.animate and voice is not self._prepared:
+                self._prepare_voice(voice)
+            if self.animate and voice is self._aligned:
+                options["include_alignments"] = True
             for chunk in voice.synthesize(cleaned_text, **options):
-                yield chunk.audio_int16_array, voice.config.sample_rate
+                pcm, rate = chunk.audio_int16_array, voice.config.sample_rate
+                track = None
+                if "include_alignments" in options:
+                    try:
+                        track = make_track(chunk, pcm, rate)
+                    except Exception as exc:
+                        print(f"[Avatar] Bloc sans alignement : {exc}")
+                yield pcm, rate, track
 
     def speak_stream(
         self, texts: Iterable[str], on_start: Optional[Callable[[], None]] = None,
@@ -258,6 +310,8 @@ class TTSManager:
             self.stop()
             self.is_playing = True
             session_id = self.current_session
+            cancelled = self._cancel_audio = threading.Event()
+            output = Output(self.mouth, cancelled, lambda: self.volume) if self.animate else None
 
         def _speak_thread():
             stream = None
@@ -268,13 +322,16 @@ class TTSManager:
                         if session_id != self.current_session:
                             return
                         # Piper génère l'audio par petits morceaux (streaming).
-                        for samples, sample_rate in self.synthesize_pcm(text, voice=voice):
+                        for samples, sample_rate, track in self.speech_blocks(text, voice=voice):
+                            if cancelled.is_set():
+                                return
                             if stream is None:
                                 with self.lock:
                                     if session_id != self.current_session:
                                         return
                                     stream = sd.OutputStream(
                                         samplerate=sample_rate, channels=1, dtype="int16",
+                                        **({"callback": output.callback, "latency": "low"} if output else {}),
                                     )
                                     audio.callback(self._close_playback, stream, session_id)
                                     stream.start()
@@ -282,6 +339,11 @@ class TTSManager:
                                 if on_start:
                                     on_start()
 
+                            if output:
+                                output.put(stream, samples, sample_rate, track)
+                                if cancelled.is_set():
+                                    return
+                                continue
                             # Limiter les écritures à 100 ms pour faciliter l'interruption.
                             chunk_size = int(sample_rate * 0.1)
                             for i in range(0, len(samples), chunk_size):
@@ -291,6 +353,8 @@ class TTSManager:
                                 if self.volume != 1.0:
                                     segment = (segment * self.volume).astype(np.int16)
                                 stream.write(segment)
+                    if output and stream is not None:
+                        output.drain(stream)
             except Exception as exc:
                 # Un abort() volontaire peut interrompre une écriture en cours.
                 if session_id == self.current_session:

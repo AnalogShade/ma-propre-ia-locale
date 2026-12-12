@@ -6,6 +6,8 @@ import os
 from PIL import Image, ImageTk
 from stt_manager import STTManager
 from tts_manager import TTSManager
+from avatar_3d import Avatar3D
+from time import monotonic
 from agent_controller import AgentController
 from app_data import OUTPUT_IMAGES, storage
 from live_voice import LiveVoiceSession
@@ -197,14 +199,11 @@ class AnnaGUI:
             self.tts_manager = TTSManager()
             if self.tts_manager.has_deps:
                 saved_voice = self.ctrl.settings.get_setting("selected_tts_voice")
-                if saved_voice and saved_voice in self.tts_manager.PIPER_VOICES:
-                    if saved_voice in self.tts_manager.get_voices():
-                        self.tts_manager.load_voice(saved_voice)
-                else:
-                    if "fr_FR-upmc-medium" in self.tts_manager.get_voices():
-                        self.tts_manager.load_voice("fr_FR-upmc-medium")
-                    elif self.tts_manager.get_voices():
-                        self.tts_manager.load_voice(self.tts_manager.get_voices()[0])
+                # TTSManager a déjà chargé la voix par défaut.
+                if (saved_voice and saved_voice != self.tts_manager.current_voice_name
+                        and saved_voice in self.tts_manager.PIPER_VOICES
+                        and saved_voice in self.tts_manager.get_voices()):
+                    self.tts_manager.load_voice(saved_voice)
             else:
                 print("[GUI TTS] Synthèse vocale désactivée : dépendances manquantes.")
         except Exception as e:
@@ -306,15 +305,26 @@ class AnnaGUI:
         self.avatar_label = tk.Label(self.left_frame, text="Avatar Anna", bg=neon.PANEL,
                                      fg=neon.MUTED, font=(neon.FONT, 10), bd=0)
         self.avatar_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.avatar_player = None
+        self.avatar_job = None
+        self.avatar_emotion = "neutral"
         self.load_avatar()
 
         self.sidebar_controls = tk.Frame(self.left_panel, bg=neon.BACKGROUND)
         self.sidebar_controls.pack(fill="x")
 
         # Bouton TTS (Speaker) sous le cadre de l'avatar.
-        self.tts_button = neon.Button(self.sidebar_controls, text="Voix", icon="speaker",
+        voice_row = tk.Frame(self.sidebar_controls, bg=neon.BACKGROUND)
+        voice_row.pack(fill="x", pady=(0, 7))
+        self.tts_button = neon.Button(voice_row, text="Voix", icon="speaker",
                                       command=self.show_voice_menu, compact=True)
-        self.tts_button.pack(fill="x", pady=(0, 7))
+        self.tts_button.pack(side="left", fill="x", expand=True)
+        self.avatar_button = neon.Button(voice_row, text="2D", width=5, compact=True,
+                                         command=self._choose_avatar)
+        self.avatar_button.pack(side="right", padx=(6, 0))
+        self.avatar_tip = ToolTip(self.avatar_button, "Choisir l’avatar 2D ou 3D")
+        if self.settings.get_setting("avatar_mode", "3D") == "3D":
+            self._set_avatar_mode("3D")
 
         self.volume_frame = self._sidebar_card()
         self.volume_label = tk.Label(self.volume_frame, text="Volume : 50%", bg=neon.PANEL,
@@ -1085,7 +1095,7 @@ class AnnaGUI:
             menu.add_command(label=label_text, command=lambda vid=voice_id: self.select_voice_from_menu(vid))
             
         menu.add_separator()
-        menu.add_command(label="Arrêter la lecture", command=self.tts_manager.stop)
+        menu.add_command(label="Arrêter la lecture", command=self._stop_reading)
             
         x = self.root.winfo_pointerx()
         y = self.root.winfo_pointery()
@@ -1290,6 +1300,7 @@ class AnnaGUI:
                         try:
                             from tts_manager import TTSManager
                             self.tts_manager = TTSManager()
+                            self._sync_avatar_voice()
                             self.update_volume(self.volume_scale.get())
                             if self.tts_manager.has_deps:
                                 self.tts_button.config(text="Voix", state="normal")
@@ -1328,6 +1339,11 @@ class AnnaGUI:
         else:
             self.volume_label.config(text=f"Volume : {volume_pct}%")
 
+    def _stop_reading(self):
+        self.tts_manager.stop()
+        self.current_tts_tag = None
+        self.tts_button.config(text="Voix")
+
     def play_tts(self, message, tag_id):
         if self.live_voice_session is not None:
             return
@@ -1335,24 +1351,92 @@ class AnnaGUI:
             return
         # Si on clique sur le même message qui est déjà en cours de lecture : on arrête tout
         if self.tts_manager.is_playing and self.current_tts_tag == tag_id:
-            self.tts_manager.stop()
-            self.current_tts_tag = None
+            self._stop_reading()
             return
 
         # On définit le tag immédiatement pour éviter les conditions de course lors de clics rapides
         self.current_tts_tag = tag_id
 
-        def on_start():
-            self.root.after(0, lambda: self.tts_button.config(text="Lecture…"))
-            
-        def on_finish():
-            self.current_tts_tag = None
-            self.root.after(0, lambda: self.tts_button.config(text="Voix"))
-            
-        self.tts_manager.speak(message, on_start=on_start, on_finish=on_finish)
+        def show_playback(playing):
+            if self.current_tts_tag == tag_id:
+                self.tts_button.config(text="Lecture…" if playing else "Voix")
+                if not playing:
+                    self.current_tts_tag = None
+
+        self.tts_manager.speak(
+            message, on_start=lambda: self.root.after(0, show_playback, True),
+            on_finish=lambda: self.root.after(0, show_playback, False),
+        )
+
+    def _choose_avatar(self):
+        button = self.avatar_button
+        if not hasattr(self, "avatar_menu"):
+            self.avatar_menu = tk.Menu(button, tearoff=False)
+            neon.style_menu(self.avatar_menu)
+            for mode, title in (("3D", "3D animée"), ("2D", "2D · portraits PNG")):
+                self.avatar_menu.add_command(
+                    label=title, command=lambda mode=mode: self._set_avatar_mode(mode, save=True))
+        self.avatar_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def _sync_avatar_voice(self):
+        if self.tts_manager and self.tts_manager.has_deps:
+            self.tts_manager.animate = self.avatar_player is not None
+            if self.tts_manager.animate:
+                self.tts_manager.prepare_animation()
+
+    def _set_avatar_mode(self, mode, save=False):
+        if mode == "3D" and self.avatar_player:
+            if save:
+                self.settings.set_setting("avatar_mode", mode)
+            return
+        if self.avatar_job is not None:
+            self.root.after_cancel(self.avatar_job)
+            self.avatar_job = None
+        if self.avatar_player is not None:
+            self.avatar_player.stop.set()
+            self.avatar_player = None
+        self.avatar_button.configure(text=mode)
+        self.avatar_tip.text = "Choisir l’avatar 2D ou 3D"
+        if mode == "3D":
+            self.avatar_player = Avatar3D()
+            self.avatar_job = self.root.after(30, self._poll_avatar)
+        else:
+            self.load_avatar(self.avatar_emotion)
+        self._sync_avatar_voice()
+        if save:
+            self.settings.set_setting("avatar_mode", mode)
+
+    def _poll_avatar(self):
+        self.avatar_job = None
+        player = self.avatar_player
+        visible = self.avatar_label.winfo_viewable()
+        size = self.avatar_size - 4
+        mouth = getattr(self.tts_manager, "mouth", None)
+        if not player.request:
+            player.last_frame = monotonic()
+        player.request = (size, self.avatar_emotion, mouth) if visible else None
+        try:
+            if player.error:
+                raise RuntimeError(player.error)
+            if visible and monotonic() - player.last_frame > 10:
+                raise TimeoutError("Le lecteur 3D ne répond plus")
+            if visible and player.images:
+                frame = player.images.pop()
+                if frame.width == size:
+                    self.tk_avatar = ImageTk.PhotoImage(frame, master=self.root)
+                    self.avatar_label.configure(image=self.tk_avatar, text="")
+        except Exception as exc:
+            print(f"[Avatar] Retour aux PNG : {exc}")
+            self._set_avatar_mode("2D")
+            self.avatar_tip.text = f"3D indisponible · {exc}"
+            return
+        self.avatar_job = self.root.after(22 if visible else 200, self._poll_avatar)
 
     def load_avatar(self, emotion="neutral"):
         """Cherche une image dans le dossier avatars selon l'émotion et l'affiche."""
+        self.avatar_emotion = emotion
+        if self.avatar_player:
+            return
         avatar_dir = storage.project / "avatars"
         img_path = os.path.join(avatar_dir, f"{emotion}.png")
 
@@ -1379,7 +1463,7 @@ class AnnaGUI:
                 print(f"Erreur chargement avatar: {e}")
 
     def _render_avatar(self):
-        if self.avatar_source is None:
+        if self.avatar_player or self.avatar_source is None:
             return
         size = self.avatar_size - 4
         portrait = self.avatar_source.resize((size, size), Image.Resampling.LANCZOS)
@@ -3741,6 +3825,12 @@ Note : Shift + Entrée pour un saut de ligne."""
             self.close_after_live_voice = True
             self._stop_live_voice()
             return
+        if self.avatar_job is not None:
+            self.root.after_cancel(self.avatar_job)
+        if self.avatar_player:
+            self.avatar_player.stop.set()
+        if self.tts_manager and self.tts_manager.has_deps:
+            self.tts_manager.stop()
         self.ctrl.conversation.close()
         self.model_loading.close()
         try:

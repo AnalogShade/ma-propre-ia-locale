@@ -367,7 +367,11 @@ class LiveVoiceSession:
                 if phrase.length_scale is not None:
                     options["length_scale"] = phrase.length_scale
                 has_audio = False
-                for pcm, rate in self._tts.synthesize_pcm(phrase.text, **options):
+                if getattr(self._tts, "animate", False):
+                    blocks = self._tts.speech_blocks(phrase.text, **options)
+                else:
+                    blocks = ((pcm, rate, None) for pcm, rate in self._tts.synthesize_pcm(phrase.text, **options))
+                for pcm, rate, track in blocks:
                     if reply.cancelled.is_set():
                         return
                     if not has_audio:
@@ -382,7 +386,8 @@ class LiveVoiceSession:
                             if emotion != previous_emotion and (previous_emotion is None or emotion != "neutral"):
                                 self.events.put(("emotion", emotion))
                                 previous_emotion = emotion
-                    if not audio.write(pcm, rate, reply.cancelled):
+                    sync = {"mouth": self._tts.mouth, "track": track} if track is not None else {}
+                    if not audio.write(pcm, rate, reply.cancelled, **sync):
                         return
                     has_audio = True
                 if has_audio:

@@ -29,3 +29,6 @@ compressed_context.txt
 # Instantanés de session et rapports générés localement
 .anna/
 graphify-out/
+
+# Sauvegardes automatiques Blender
+*.blend[0-9]*

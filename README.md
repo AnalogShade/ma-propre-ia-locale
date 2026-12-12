@@ -27,6 +27,18 @@ Pour essayer Anna immédiatement :
 
 ---
 
+## Avatar 3D animé
+
+![Les sept expressions d’Anna](Anna%203D/Apercus_V2/05_Emotions.png)
+
+Le modèle 3D est inclus dans le dépôt et dans le ZIP GitHub. Pour installer les dépendances depuis la racine du projet, lancez `python -m pip install -r requirements.txt`. Cette commande met aussi à niveau Piper sur les installations existantes.
+
+Anna affiche le buste animé directement dans Tkinter, sans Blender. Le bouton **3D** à côté de **Voix** permet de revenir aux portraits 2D. Le rendu nécessite OpenGL 3.3. Si le lecteur ne démarre pas, Anna affiche automatiquement les PNG.
+
+Dans **Voix**, choisissez une voix française et acceptez son téléchargement au premier usage. La synchronisation labiale fonctionne en lecture et en conversation vocale. Les modèles de voix et de conversation se téléchargent séparément.
+
+[Démo vidéo](Anna%203D/Apercus_V2/Anna_Demo.mp4) · [Guide Tkinter](ANNA_3D_TKINTER.md) · [Sources Blender et animation](Anna%203D/MODE_EMPLOI_V2.md)
+
 ## 1. Présentation du projet
 
 ### 🤔 Qu'est-ce qu'Anna ?
